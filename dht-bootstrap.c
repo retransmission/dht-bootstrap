@@ -480,13 +480,10 @@ static int
 process_incoming(int s)
 {
     int rc, message, i;
-    unsigned char tid[16], id[20], info_hash[20], target[20];
-    unsigned char buf[1536], nodes[256], nodes6[1024], token[128];
-    int tid_len = 16, token_len = 128;
+    unsigned char tid[16], id[20], target[20];
+    unsigned char buf[1536], nodes[256], nodes6[1024];
+    int tid_len = 16;
     int nodes_len = 256, nodes6_len = 1024;
-    unsigned short port;
-    unsigned char values[2048], values6[2048];
-    int values_len = 2048, values6_len = 2048;
     int want;
     struct sockaddr_storage source_storage;
     struct sockaddr *source = (struct sockaddr*)&source_storage;
@@ -514,10 +511,13 @@ process_incoming(int s)
         return 1;
     }
 
-    message = parse_message(buf, rc, tid, &tid_len, id, info_hash,
-                            target, &port, token, &token_len,
+    /* Pass NULL for the fields this bootstrap node never looks at
+       (info_hash, port, token, values) so parse_message skips scanning
+       for them. */
+    message = parse_message(buf, rc, tid, &tid_len, id, NULL,
+                            target, NULL, NULL, NULL,
                             nodes, &nodes_len, nodes6, &nodes6_len,
-                            values, &values_len, values6, &values6_len,
+                            NULL, NULL, NULL, NULL,
                             &want);
 
     if(message < 0)
@@ -1147,6 +1147,7 @@ parse_message(const unsigned char *buf, int buflen,
               int *want_return)
 {
     const unsigned char *p;
+    int message;
 
     /* This code will happily crash if the buffer is not NUL-terminated. */
     if(buf[buflen] != '\0') {
@@ -1156,6 +1157,26 @@ parse_message(const unsigned char *buf, int buflen,
 
 #define CHECK(ptr, len)                                                 \
     if(((unsigned char*)ptr) + (len) > (buf) + (buflen)) goto overflow;
+
+    /* Work out the message type up front so the field extraction below can
+       skip anything this type does not carry -- target/want only appear in
+       find_node/get_peers queries, nodes/nodes6 only in replies. */
+    if(memmem(buf, buflen, "1:y1:r", 6))
+        message = REPLY;
+    else if(memmem(buf, buflen, "1:y1:e", 6))
+        message = ERROR;
+    else if(!memmem(buf, buflen, "1:y1:q", 6))
+        return -1;
+    else if(memmem(buf, buflen, "1:q4:ping", 9))
+        message = PING;
+    else if(memmem(buf, buflen, "1:q9:find_node", 14))
+        message = FIND_NODE;
+    else if(memmem(buf, buflen, "1:q9:get_peers", 14))
+        message = GET_PEERS;
+    else if(memmem(buf, buflen, "1:q13:announce_peer", 19))
+        message = ANNOUNCE_PEER;
+    else
+        return -1;
 
     if(tid_return) {
         p = memmem(buf, buflen, "1:t", 3);
@@ -1202,7 +1223,7 @@ parse_message(const unsigned char *buf, int buflen,
         } else
             *port_return = 0;
     }
-    if(target_return) {
+    if(target_return && (message == FIND_NODE || message == GET_PEERS)) {
         p = memmem(buf, buflen, "6:target20:", 11);
         if(p) {
             CHECK(p + 11, 20);
@@ -1210,6 +1231,8 @@ parse_message(const unsigned char *buf, int buflen,
         } else {
             memset(target_return, 0, 20);
         }
+    } else if(target_return) {
+        memset(target_return, 0, 20);
     }
     if(token_return) {
         p = memmem(buf, buflen, "5:token", 7);
@@ -1227,7 +1250,7 @@ parse_message(const unsigned char *buf, int buflen,
             *token_len = 0;
     }
 
-    if(nodes_len) {
+    if(nodes_len && message == REPLY) {
         p = memmem(buf, buflen, "5:nodes", 7);
         if(p) {
             long l;
@@ -1241,9 +1264,11 @@ parse_message(const unsigned char *buf, int buflen,
                 *nodes_len = 0;
         } else
             *nodes_len = 0;
+    } else if(nodes_len) {
+        *nodes_len = 0;
     }
 
-    if(nodes6_len) {
+    if(nodes6_len && message == REPLY) {
         p = memmem(buf, buflen, "6:nodes6", 8);
         if(p) {
             long l;
@@ -1257,6 +1282,8 @@ parse_message(const unsigned char *buf, int buflen,
                 *nodes6_len = 0;
         } else
             *nodes6_len = 0;
+    } else if(nodes6_len) {
+        *nodes6_len = 0;
     }
 
     if(values_len || values6_len) {
@@ -1302,7 +1329,7 @@ parse_message(const unsigned char *buf, int buflen,
         }
     }
 
-    if(want_return) {
+    if(want_return && (message == FIND_NODE || message == GET_PEERS)) {
         p = memmem(buf, buflen, "4:wantl", 7);
         if(p) {
             int i = p - buf + 7;
@@ -1323,25 +1350,13 @@ parse_message(const unsigned char *buf, int buflen,
         } else {
             *want_return = -1;
         }
+    } else if(want_return) {
+        *want_return = -1;
     }
 
 #undef CHECK
 
-    if(memmem(buf, buflen, "1:y1:r", 6))
-        return REPLY;
-    if(memmem(buf, buflen, "1:y1:e", 6))
-        return ERROR;
-    if(!memmem(buf, buflen, "1:y1:q", 6))
-        return -1;
-    if(memmem(buf, buflen, "1:q4:ping", 9))
-        return PING;
-    if(memmem(buf, buflen, "1:q9:find_node", 14))
-       return FIND_NODE;
-    if(memmem(buf, buflen, "1:q9:get_peers", 14))
-        return GET_PEERS;
-    if(memmem(buf, buflen, "1:q13:announce_peer", 19))
-       return ANNOUNCE_PEER;
-    return -1;
+    return message;
 
  overflow:
     debugf("Truncated message.\n");
