@@ -126,7 +126,7 @@ static int dht_socket = -1;
 static int dht_socket6 = -1;
 
 struct node {
-    unsigned char id[160];
+    unsigned char id[20];
     struct sockaddr_storage ss;
     socklen_t sslen;
 };
@@ -310,7 +310,7 @@ new_node(unsigned char *id, struct sockaddr *sa, socklen_t salen, int confirm)
             return 0;
     }
 
-    memcpy(&list->nodes[list->tail].id, id, 160);
+    memcpy(&list->nodes[list->tail].id, id, 20);
     memcpy(&list->nodes[list->tail].ss, sa, salen);
     list->nodes[list->tail].sslen = salen;
     list->tail = (list->tail + 1) % CIRCULAR_LIST_SIZE;
