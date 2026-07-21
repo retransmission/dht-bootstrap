@@ -129,13 +129,20 @@ struct node {
     unsigned char id[20];
     struct sockaddr_storage ss;
     socklen_t sslen;
+    int hnext;                  /* next node in the same hash bucket, or -1 */
 };
-    
+
+/* Must be a power of two: the address hash masks with CIRCULAR_LIST_SIZE - 1. */
 #define CIRCULAR_LIST_SIZE 256
 
 struct circular_list {
     int head;
     int tail;
+    /* Hash index over the addresses currently in the list, so new_node()
+       can reject duplicates in O(1) instead of scanning the whole ring.
+       Each bucket holds the index of a node, chained through node.hnext;
+       -1 marks an empty bucket or chain end. */
+    int hash[CIRCULAR_LIST_SIZE];
     struct node nodes[CIRCULAR_LIST_SIZE];
 };
 
@@ -251,6 +258,74 @@ list_free(struct circular_list *list)
     return circular(list->tail + 1, list->head);
 }
 
+/* The lists live in BSS, so their hash buckets start out zeroed; we must
+   reset them to the -1 empty marker before use. */
+
+static void
+list_init(struct circular_list *list)
+{
+    int i;
+    list->head = list->tail = 0;
+    for(i = 0; i < CIRCULAR_LIST_SIZE; i++)
+        list->hash[i] = -1;
+}
+
+static inline unsigned
+hash_addr(const void *sa, socklen_t salen)
+{
+    const unsigned char *p = sa;
+    unsigned h = 2166136261U;           /* FNV-1a */
+    socklen_t k;
+    for(k = 0; k < salen; k++) {
+        h ^= p[k];
+        h *= 16777619U;
+    }
+    return h & (CIRCULAR_LIST_SIZE - 1);
+}
+
+/* Link node `idx` (already populated) into its address bucket. */
+static void
+hash_insert(struct circular_list *list, int idx)
+{
+    unsigned b = hash_addr(&list->nodes[idx].ss, list->nodes[idx].sslen);
+    list->nodes[idx].hnext = list->hash[b];
+    list->hash[b] = idx;
+}
+
+/* Unlink node `idx` from its address bucket (called before it is evicted). */
+static void
+hash_remove(struct circular_list *list, int idx)
+{
+    unsigned b = hash_addr(&list->nodes[idx].ss, list->nodes[idx].sslen);
+    int cur = list->hash[b];
+    int prev = -1;
+    while(cur != -1) {
+        if(cur == idx) {
+            if(prev == -1)
+                list->hash[b] = list->nodes[cur].hnext;
+            else
+                list->nodes[prev].hnext = list->nodes[cur].hnext;
+            return;
+        }
+        prev = cur;
+        cur = list->nodes[cur].hnext;
+    }
+}
+
+static int
+list_contains(struct circular_list *list, struct sockaddr *sa, socklen_t salen)
+{
+    unsigned b = hash_addr(sa, salen);
+    int cur = list->hash[b];
+    while(cur != -1) {
+        struct node *n = &list->nodes[cur];
+        if(n->sslen == salen && memcmp(&n->ss, sa, salen) == 0)
+            return 1;
+        cur = n->hnext;
+    }
+    return 0;
+}
+
 static int
 list_pop(struct circular_list *list,
          struct sockaddr_storage *ss, socklen_t *sslen)
@@ -260,6 +335,7 @@ list_pop(struct circular_list *list,
 
     memcpy(ss, &list->nodes[list->head].ss, list->nodes[list->head].sslen);
     *sslen = list->nodes[list->head].sslen;
+    hash_remove(list, list->head);
     list->head = (list->head + 1) % CIRCULAR_LIST_SIZE;
     return 1;
 }
@@ -289,7 +365,6 @@ static int
 new_node(unsigned char *id, struct sockaddr *sa, socklen_t salen, int confirm)
 {
     struct circular_list *list;
-    int i;
 
     if(sa->sa_family == AF_INET)
         list = confirm >= 2 ? &v4_confirmed : &v4_new;
@@ -305,18 +380,18 @@ new_node(unsigned char *id, struct sockaddr *sa, socklen_t salen, int confirm)
     if(confirm == 1 && list_free(list) < 32)
         return 0;
 
-    for(i = list->head; i != list->tail; i = (i + 1) % CIRCULAR_LIST_SIZE) {
-        struct node *n = &list->nodes[i];
-        if(n->sslen == salen && memcmp(&n->ss, sa, salen) == 0)
-            return 0;
-    }
+    if(list_contains(list, sa, salen))
+        return 0;
 
     memcpy(&list->nodes[list->tail].id, id, 20);
     memcpy(&list->nodes[list->tail].ss, sa, salen);
     list->nodes[list->tail].sslen = salen;
+    hash_insert(list, list->tail);
     list->tail = (list->tail + 1) % CIRCULAR_LIST_SIZE;
-    if(list->head == list->tail)
+    if(list->head == list->tail) {
+        hash_remove(list, list->head);
         list->head = (list->head + 1) % CIRCULAR_LIST_SIZE;
+    }
 
     return 1;
 }
@@ -695,6 +770,11 @@ main(int argc, char **argv)
 
         i++;
     }
+
+    list_init(&v4_new);
+    list_init(&v6_new);
+    list_init(&v4_confirmed);
+    list_init(&v6_confirmed);
 
     token_bucket_time = time(NULL);
     token_bucket_tokens = MAX_TOKEN_BUCKET_TOKENS;
