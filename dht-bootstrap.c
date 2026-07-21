@@ -132,8 +132,13 @@ struct node {
     int hnext;                  /* next node in the same hash bucket, or -1 */
 };
 
-/* Must be a power of two: the address hash masks with CIRCULAR_LIST_SIZE - 1. */
-#define CIRCULAR_LIST_SIZE 256
+/* How many nodes we track per (family, confirmed) list.  Bigger lists let a
+   well-resourced server hold and hand out a more diverse set of nodes.  With
+   the O(1) address hash this costs memory but not per-packet CPU: each list is
+   CIRCULAR_LIST_SIZE * (sizeof(struct node) + sizeof(int)) bytes, and there are
+   four of them (~43 MB total at 65536).  Must be a power of two: the address
+   hash masks with CIRCULAR_LIST_SIZE - 1. */
+#define CIRCULAR_LIST_SIZE 65536
 
 struct circular_list {
     int head;
@@ -148,7 +153,14 @@ struct circular_list {
 
 struct circular_list v4_new, v6_new, v4_confirmed, v6_confirmed;
 
-#define MAX_TOKEN_BUCKET_TOKENS 40
+/* Request rate limit: burst capacity and steady refill (tokens per second).
+   Sized for a server that is meant to answer a high query rate. */
+#define MAX_TOKEN_BUCKET_TOKENS 8000
+#define TOKEN_BUCKET_REFILL_PER_SEC 2000
+
+/* Number of nodes returned in a find_node/get_peers reply, per family. */
+#define NODES_PER_REPLY 16
+
 static time_t token_bucket_time;
 static int token_bucket_tokens;
 
@@ -413,7 +425,7 @@ token_bucket(void)
         else if(elapsed > MAX_TOKEN_BUCKET_TOKENS)
             elapsed = MAX_TOKEN_BUCKET_TOKENS;
         token_bucket_tokens = MIN(MAX_TOKEN_BUCKET_TOKENS,
-                                  4 * (int)elapsed);
+                                  TOKEN_BUCKET_REFILL_PER_SEC * (int)elapsed);
         token_bucket_time = now;
     }
 
@@ -1022,7 +1034,7 @@ buffer_random_nodes(int af, unsigned char *nodes)
     }
 
     n = 0;
-    while(n < 8) {
+    while(n < NODES_PER_REPLY) {
         rc = list_random(list, id, &ss, &sslen);
         if(rc < 1)
             break;
@@ -1055,8 +1067,8 @@ send_random_nodes(struct sockaddr *sa, int salen,
                   const unsigned char *tid, int tid_len,
                   const unsigned char *id, int want)
 {
-    unsigned char nodes[8 * 26];
-    unsigned char nodes6[8 * 38];
+    unsigned char nodes[NODES_PER_REPLY * 26];
+    unsigned char nodes6[NODES_PER_REPLY * 38];
     int numnodes = 0, numnodes6 = 0;
 
     if(want < 0)
