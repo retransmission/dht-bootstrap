@@ -374,6 +374,141 @@ send_request(struct circular_list *list, int dopop, int doping, int want)
     }
 }
 
+/* Read and handle one datagram from the given socket.  Returns 1 if a
+   datagram was consumed, 0 if the socket was dry or on error. */
+
+static int
+process_incoming(int s)
+{
+    int rc, message, i;
+    unsigned char tid[16], id[20], info_hash[20], target[20];
+    unsigned char buf[1536], nodes[256], nodes6[1024], token[128];
+    int tid_len = 16, token_len = 128;
+    int nodes_len = 256, nodes6_len = 1024;
+    unsigned short port;
+    unsigned char values[2048], values6[2048];
+    int values_len = 2048, values6_len = 2048;
+    int want;
+    struct sockaddr_storage source_storage;
+    struct sockaddr *source = (struct sockaddr*)&source_storage;
+    socklen_t sourcelen = sizeof(source_storage);
+
+    rc = recvfrom(s, buf, 1536, 0, source, &sourcelen);
+
+    if(rc < 0)
+        return 0;
+
+    if(sourcelen > sizeof(struct sockaddr_storage))
+        return 1;
+
+    if(is_martian(source))
+        return 1;
+
+    /* There's a bug in parse_message -- it will happily overflow the
+       buffer if it's not NUL-terminated.  For now, put a NUL at the
+       end of buffers. */
+
+    if(rc < 1536) {
+        buf[rc] = '\0';
+    } else {
+        debugf("Overlong message.\n");
+        return 1;
+    }
+
+    message = parse_message(buf, rc, tid, &tid_len, id, info_hash,
+                            target, &port, token, &token_len,
+                            nodes, &nodes_len, nodes6, &nodes6_len,
+                            values, &values_len, values6, &values6_len,
+                            &want);
+
+    if(message < 0)
+        return 1;
+
+    if(id_cmp(id, myid) == 0) {
+        debugf("Received message from self.\n");
+        return 1;
+    }
+
+    if(message > REPLY) {
+        /* Rate limit requests. */
+        if(!token_bucket()) {
+            debugf("Dropping request due to rate limiting.\n");
+            return 1;
+        }
+    }
+
+    switch(message) {
+    case REPLY:
+        if(tid_len != 4) {
+            debugf("Broken node truncates transaction ids.\n");
+            return 1;
+        }
+        if(tid_match(tid, "pn", NULL)) {
+            debugf("Pong!\n");
+            new_node(id, source, sourcelen, 2);
+        } else if(tid_match(tid, "fn", NULL)) {
+            debugf("Nodes found!\n");
+            if(nodes_len % 26 != 0 || nodes6_len % 38 != 0) {
+                debugf("Unexpected length for node info!\n");
+            } else {
+                new_node(id, source, sourcelen, 2);
+                for(i = 0; i < nodes_len / 26; i++) {
+                    unsigned char *ni = nodes + i * 26;
+                    struct sockaddr_in sin;
+                    if(id_cmp(ni, myid) == 0)
+                        continue;
+                    memset(&sin, 0, sizeof(sin));
+                    sin.sin_family = AF_INET;
+                    memcpy(&sin.sin_addr, ni + 20, 4);
+                    memcpy(&sin.sin_port, ni + 24, 2);
+                    new_node(ni, (struct sockaddr*)&sin, sizeof(sin),
+                             0);
+                }
+                for(i = 0; i < nodes6_len / 38; i++) {
+                    unsigned char *ni = nodes6 + i * 38;
+                    struct sockaddr_in6 sin6;
+                    if(id_cmp(ni, myid) == 0)
+                        continue;
+                    memset(&sin6, 0, sizeof(sin6));
+                    sin6.sin6_family = AF_INET6;
+                    memcpy(&sin6.sin6_addr, ni + 20, 16);
+                    memcpy(&sin6.sin6_port, ni + 36, 2);
+                    new_node(ni, (struct sockaddr*)&sin6, sizeof(sin6),
+                             0);
+                }
+            }
+        } else {
+            debugf("Unexpected reply!\n");
+        }
+        break;
+    case PING:
+        debugf("Ping (%d)!\n", tid_len);
+        new_node(id, source, sourcelen, 1);
+        debugf("Sending pong.\n");
+        send_pong(source, sourcelen, tid, tid_len);
+        break;
+
+    case FIND_NODE:
+    case GET_PEERS:
+        if(message == FIND_NODE)
+            debugf("Find node!\n");
+        else
+            debugf("Get peers!\n");
+        new_node(id, source, sourcelen, 1);
+        debugf("Sending nodes (%d).\n", want);
+        send_random_nodes(source, sourcelen,
+                          tid, tid_len, target, want);
+        break;
+    case ANNOUNCE_PEER:
+        debugf("Announce peer!\n");
+        send_error(source, sourcelen, tid, tid_len,
+                   203, "This node doesn't accept announces");
+        break;
+    }
+
+    return 1;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -586,132 +721,14 @@ main(int argc, char **argv)
         }
 
         if(rc > 0) {
-            int rc, message;
-            unsigned char tid[16], id[20], info_hash[20], target[20];
-            unsigned char buf[1536], nodes[256], nodes6[1024], token[128];
-            int tid_len = 16, token_len = 128;
-            int nodes_len = 256, nodes6_len = 1024;
-            unsigned short port;
-            unsigned char values[2048], values6[2048];
-            int values_len = 2048, values6_len = 2048;
-            int want;
-            struct sockaddr_storage source_storage;
-            struct sockaddr *source = (struct sockaddr*)&source_storage;
-            socklen_t sourcelen = sizeof(source_storage);
-            if(dht_socket >= 0 && FD_ISSET(dht_socket, &readfds)) {
-                rc = recvfrom(dht_socket, buf, 1536, 0, source, &sourcelen);
-            } else if(dht_socket6 >= 0 && FD_ISSET(dht_socket6, &readfds)) {
-                rc = recvfrom(dht_socket6, buf, 1536, 0, source, &sourcelen);
-            }
-
-            if(rc < 0 || sourcelen > sizeof(struct sockaddr_storage))
-                goto dontread;
-
-            if(is_martian(source))
-                goto dontread;
-
-            /* There's a bug in parse_message -- it will happily overflow the
-               buffer if it's not NUL-terminated.  For now, put a NUL at the
-               end of buffers. */
-
-            if(rc < 1536) {
-                buf[rc] = '\0';
-            } else {
-                debugf("Overlong message.\n");
-                goto dontread;
-            }
-
-            message = parse_message(buf, rc, tid, &tid_len, id, info_hash,
-                                    target, &port, token, &token_len,
-                                    nodes, &nodes_len, nodes6, &nodes6_len,
-                                    values, &values_len, values6, &values6_len,
-                                    &want);
-
-            if(id_cmp(id, myid) == 0) {
-                debugf("Received message from self.\n");
-                goto dontread;
-            }
-
-            if(message > REPLY) {
-                /* Rate limit requests. */
-                if(!token_bucket()) {
-                    debugf("Dropping request due to rate limiting.\n");
-                    goto dontread;
-                }
-            }
-
-            switch(message) {
-            case REPLY:
-                if(tid_len != 4) {
-                    debugf("Broken node truncates transaction ids.\n");
-                    goto dontread;
-                }
-                if(tid_match(tid, "pn", NULL)) {
-                    debugf("Pong!\n");
-                    new_node(id, source, sourcelen, 2);
-                } else if(tid_match(tid, "fn", NULL)) {
-                    debugf("Nodes found!\n");
-                    if(nodes_len % 26 != 0 || nodes6_len % 38 != 0) {
-                        debugf("Unexpected length for node info!\n");
-                    } else {
-                        new_node(id, source, sourcelen, 2);
-                        for(i = 0; i < nodes_len / 26; i++) {
-                            unsigned char *ni = nodes + i * 26;
-                            struct sockaddr_in sin;
-                            if(id_cmp(ni, myid) == 0)
-                                continue;
-                            memset(&sin, 0, sizeof(sin));
-                            sin.sin_family = AF_INET;
-                            memcpy(&sin.sin_addr, ni + 20, 4);
-                            memcpy(&sin.sin_port, ni + 24, 2);
-                            new_node(ni, (struct sockaddr*)&sin, sizeof(sin),
-                                     0);
-                        }
-                        for(i = 0; i < nodes6_len / 38; i++) {
-                            unsigned char *ni = nodes6 + i * 38;
-                            struct sockaddr_in6 sin6;
-                            if(id_cmp(ni, myid) == 0)
-                                continue;
-                            memset(&sin6, 0, sizeof(sin6));
-                            sin6.sin6_family = AF_INET6;
-                            memcpy(&sin6.sin6_addr, ni + 20, 16);
-                            memcpy(&sin6.sin6_port, ni + 36, 2);
-                            new_node(ni, (struct sockaddr*)&sin6, sizeof(sin6),
-                                     0);
-                        }
-                    }
-                } else {
-                    debugf("Unexpected reply!\n");
-                    goto dontread;
-                }
-                break;
-            case PING:
-                debugf("Ping (%d)!\n", tid_len);
-                new_node(id, source, sourcelen, 1);
-                debugf("Sending pong.\n");
-                send_pong(source, sourcelen, tid, tid_len);
-                break;
-
-            case FIND_NODE:
-            case GET_PEERS:
-                if(message == FIND_NODE)
-                    debugf("Find node!\n");
-                else
-                    debugf("Get peers!\n");
-                new_node(id, source, sourcelen, 1);
-                debugf("Sending nodes (%d).\n", want);
-                send_random_nodes(source, sourcelen,
-                                  tid, tid_len, target, want);
-                break;
-            case ANNOUNCE_PEER:
-                debugf("Announce peer!\n");
-                send_error(source, sourcelen, tid, tid_len,
-                           203, "This node doesn't accept announces");
-                break;
-            }
+            /* Read from both sockets when both are ready -- a busy
+               IPv4 socket must not starve the IPv6 one, or the other
+               way around. */
+            if(dht_socket >= 0 && FD_ISSET(dht_socket, &readfds))
+                process_incoming(dht_socket);
+            if(dht_socket6 >= 0 && FD_ISSET(dht_socket6, &readfds))
+                process_incoming(dht_socket6);
         }
-
-    dontread:
 
         /* We need to be careful to avoid a positive feedback loop.  Make
            sure we send at most one packet each time through the select
