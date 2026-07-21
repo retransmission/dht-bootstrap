@@ -271,7 +271,7 @@ list_random(struct circular_list *list, unsigned char *id,
     if(list->head == list->tail)
         return 0;
 
-    n = random() % (list->tail - list->head);
+    n = random() % list_elements(list);
     n = (list->head + n) % CIRCULAR_LIST_SIZE;
 
     if(id)
