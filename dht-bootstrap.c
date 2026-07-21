@@ -326,8 +326,19 @@ token_bucket(void)
 {
     time_t now = time(NULL);
     if(token_bucket_tokens == 0) {
+        /* Clamp the elapsed time before scaling it: an unbounded delta
+           (long idle period, or the clock jumping backwards) would
+           otherwise overflow the int refill computation.  Capping at
+           MAX_TOKEN_BUCKET_TOKENS is safe because the refill rate is at
+           least one token per second, so a larger delta can't raise the
+           MIN below. */
+        time_t elapsed = now - token_bucket_time;
+        if(elapsed < 0)
+            elapsed = 0;
+        else if(elapsed > MAX_TOKEN_BUCKET_TOKENS)
+            elapsed = MAX_TOKEN_BUCKET_TOKENS;
         token_bucket_tokens = MIN(MAX_TOKEN_BUCKET_TOKENS,
-                                  4 * (now - token_bucket_time));
+                                  4 * (int)elapsed);
         token_bucket_time = now;
     }
 
