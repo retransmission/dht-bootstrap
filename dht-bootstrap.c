@@ -1169,13 +1169,13 @@ parse_message(const unsigned char *buf, int buflen,
                     CHECK(q + 1, l);
                     if(l == 6) {
                         if(j + l > *values_len)
-                            continue;
+                            break;
                         i = q + 1 + l - (char*)buf;
                         memcpy((char*)values_return + j, q + 1, l);
                         j += l;
                     } else if(l == 18) {
                         if(j6 + l > *values6_len)
-                            continue;
+                            break;
                         i = q + 1 + l - (char*)buf;
                         memcpy((char*)values6_return + j6, q + 1, l);
                         j6 += l;
