@@ -1190,7 +1190,8 @@ parse_message(const unsigned char *buf, int buflen,
                 *tid_len = l;
             } else
                 *tid_len = 0;
-        }
+        } else
+            *tid_len = 0;
     }
     if(id_return) {
         p = memmem(buf, buflen, "2:id20:", 7);
