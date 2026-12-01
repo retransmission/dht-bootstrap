@@ -25,6 +25,7 @@ THE SOFTWARE.
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdint.h>
 #include <errno.h>
 #include <string.h>
 #include <stdarg.h>
@@ -158,11 +159,31 @@ struct circular_list v4_new, v6_new, v4_confirmed, v6_confirmed;
 #define MAX_TOKEN_BUCKET_TOKENS 8000
 #define TOKEN_BUCKET_REFILL_PER_SEC 2000
 
+#define TOKEN_BUCKET_CAP ((int64_t)MAX_TOKEN_BUCKET_TOKENS * 1000)
+
 /* Number of nodes returned in a find_node/get_peers reply, per family. */
 #define NODES_PER_REPLY 16
 
-static time_t token_bucket_time;
-static int token_bucket_tokens;
+/* Outbound crawl rate while there are fresh nodes to contact.  This is
+   independent of the inbound load: a busy server must not turn every
+   incoming query into an extra outgoing one. */
+#define CRAWL_PER_SEC 200
+#if CRAWL_PER_SEC < 1 || CRAWL_PER_SEC > 1000
+#error CRAWL_PER_SEC must be between 1 and 1000
+#endif
+
+/* Datagrams read per socket for each select() wakeup. */
+#define DRAIN_BATCH 64
+
+/* Requested socket receive buffer, to absorb bursts.  The kernel caps it at
+   net.core.rmem_max. */
+#define RCVBUF_SIZE (4 * 1024 * 1024)
+
+/* Monotonic time in milliseconds, refreshed at each main-loop wakeup. */
+static int64_t now_ms;
+
+static int64_t token_bucket_time;
+static int64_t token_bucket_credit;     /* in thousandths of a token */
 
 FILE *dht_debug = NULL;
 
@@ -179,6 +200,14 @@ debugf(const char *format, ...)
         fflush(dht_debug);
     }
     va_end(args);
+}
+
+static int64_t
+monotonic_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
 static int
@@ -408,31 +437,22 @@ new_node(unsigned char *id, struct sockaddr *sa, socklen_t salen, int confirm)
     return 1;
 }
 
+static void
+token_bucket_refill(void)
+{
+    int64_t elapsed = now_ms - token_bucket_time;
+    token_bucket_time = now_ms;
+    token_bucket_credit =
+        MIN(token_bucket_credit + elapsed * TOKEN_BUCKET_REFILL_PER_SEC,
+            TOKEN_BUCKET_CAP);
+}
+
 static int
 token_bucket(void)
 {
-    time_t now = time(NULL);
-    if(token_bucket_tokens == 0) {
-        /* Clamp the elapsed time before scaling it: an unbounded delta
-           (long idle period, or the clock jumping backwards) would
-           otherwise overflow the int refill computation.  Capping at
-           MAX_TOKEN_BUCKET_TOKENS is safe because the refill rate is at
-           least one token per second, so a larger delta can't raise the
-           MIN below. */
-        time_t elapsed = now - token_bucket_time;
-        if(elapsed < 0)
-            elapsed = 0;
-        else if(elapsed > MAX_TOKEN_BUCKET_TOKENS)
-            elapsed = MAX_TOKEN_BUCKET_TOKENS;
-        token_bucket_tokens = MIN(MAX_TOKEN_BUCKET_TOKENS,
-                                  TOKEN_BUCKET_REFILL_PER_SEC * (int)elapsed);
-        token_bucket_time = now;
-    }
-
-    if(token_bucket_tokens == 0)
+    if(token_bucket_credit < 1000)
         return 0;
-
-    token_bucket_tokens--;
+    token_bucket_credit -= 1000;
     return 1;
 }
 
@@ -608,11 +628,72 @@ process_incoming(int s)
     return 1;
 }
 
+/* Read up to DRAIN_BATCH datagrams from each ready socket, alternating so
+   a busy socket can't starve the other. */
+static void
+drain(int ready4, int ready6)
+{
+    int i;
+    token_bucket_refill();
+    for(i = 0; i < DRAIN_BATCH && (ready4 || ready6); i++) {
+        if(ready4)
+            ready4 = process_incoming(dht_socket);
+        if(ready6)
+            ready6 = process_incoming(dht_socket6);
+    }
+}
+
+/* Send one request to keep the lists fed. */
+static void
+crawl(void)
+{
+    int send4, want;
+
+    if(dht_socket6 < 0)
+        send4 = 1;
+    else if(dht_socket < 0)
+        send4 = 0;
+    else
+        send4 = random() % 2;
+
+    if(send4) {
+        want = dht_socket6 >= 0 && list_free(&v6_new) > 8 ?
+            (WANT4 | WANT6) : 0;
+        if(!list_empty(&v4_new))
+            send_request(&v4_new, 1, list_free(&v4_new) < 8, want);
+        else if(!list_empty(&v4_confirmed))
+            send_request(&v4_confirmed, 0, 0, want);
+    } else {
+        want = dht_socket >= 0 && list_free(&v4_new) > 8 ?
+            (WANT4 | WANT6) : 0;
+        if(!list_empty(&v6_new))
+            send_request(&v6_new, 1, list_free(&v6_new) < 8, want);
+        else if(!list_empty(&v6_confirmed))
+            send_request(&v6_confirmed, 0, 0, want);
+    }
+}
+
+/* Milliseconds between crawl() calls.  Draw is a per-crawl random value in
+   [0, 1000), so the idle intervals stay random without being re-rolled
+   every time the state is re-evaluated. */
+static int64_t
+crawl_interval_ms(int draw)
+{
+    if((dht_socket >= 0 && !list_empty(&v4_new)) ||
+       (dht_socket6 >= 0 && !list_empty(&v6_new)))
+        return 1000 / CRAWL_PER_SEC;
+    if((dht_socket >= 0 && list_elements(&v4_confirmed) <= 16) ||
+       (dht_socket6 >= 0 && list_elements(&v6_confirmed) <= 16))
+        return draw;            /* bootstrapping: under a second */
+    return draw * 30;           /* established: under 30 seconds */
+}
+
 int
 main(int argc, char **argv)
 {
     int port = 6881, quiet = 0, ipv4 = 1, ipv6 = 1;
-    int opt, rc, i, send4;
+    int opt, rc, i, draw, rcvbuf = RCVBUF_SIZE;
+    int64_t last_crawl;
     unsigned char ttid[4];
 
     while(1) {
@@ -684,6 +765,10 @@ main(int argc, char **argv)
             perror("F_SETFL");
             exit(1);
         }
+
+        /* Best effort. */
+        setsockopt(dht_socket, SOL_SOCKET, SO_RCVBUF,
+                   &rcvbuf, sizeof(rcvbuf));
     }
 
     if(dht_socket6 >= 0) {
@@ -722,6 +807,10 @@ main(int argc, char **argv)
             perror("F_SETFL");
             exit(1);
         }
+
+        /* Best effort. */
+        setsockopt(dht_socket6, SOL_SOCKET, SO_RCVBUF,
+                   &rcvbuf, sizeof(rcvbuf));
     }
 
     {
@@ -788,21 +877,32 @@ main(int argc, char **argv)
     list_init(&v4_confirmed);
     list_init(&v6_confirmed);
 
-    token_bucket_time = time(NULL);
-    token_bucket_tokens = MAX_TOKEN_BUCKET_TOKENS;
+    now_ms = monotonic_ms();
+    token_bucket_time = now_ms;
+    token_bucket_credit = TOKEN_BUCKET_CAP;
+    last_crawl = now_ms;
+    draw = random() % 1000;
 
     while(1) {
         struct timeval tv;
         fd_set readfds;
-        int rc;
+        int64_t interval, wait;
 
-        if((dht_socket >= 0 && list_elements(&v4_confirmed) <= 16) ||
-           (dht_socket6 >= 0 && list_elements(&v6_confirmed) <= 16))
-            tv.tv_sec = 0;
-        else
-            tv.tv_sec = random() % 30;
-        tv.tv_usec = random() % 1000000;
-        
+        now_ms = monotonic_ms();
+
+        /* Outbound requests are paced by time, not by how many packets
+           arrive, so heavy inbound load can't drive a feedback loop. */
+        interval = crawl_interval_ms(draw);
+        if(now_ms - last_crawl >= interval) {
+            crawl();
+            last_crawl = now_ms;
+            draw = random() % 1000;
+            interval = crawl_interval_ms(draw);
+        }
+        wait = MAX(last_crawl + interval - now_ms, 0);
+        tv.tv_sec = wait / 1000;
+        tv.tv_usec = (wait % 1000) * 1000;
+
         FD_ZERO(&readfds);
         if(dht_socket >= 0)
             FD_SET(dht_socket, &readfds);
@@ -822,49 +922,15 @@ main(int argc, char **argv)
                 perror("select");
                 sleep(1);
             }
+            continue;
         }
 
         if(rc > 0) {
-            /* Read from both sockets when both are ready -- a busy
-               IPv4 socket must not starve the IPv6 one, or the other
-               way around. */
-            if(dht_socket >= 0 && FD_ISSET(dht_socket, &readfds))
-                process_incoming(dht_socket);
-            if(dht_socket6 >= 0 && FD_ISSET(dht_socket6, &readfds))
-                process_incoming(dht_socket6);
-        }
-
-        /* We need to be careful to avoid a positive feedback loop.  Make
-           sure we send at most one packet each time through the select
-           loop. */
-
-        if(dht_socket6 < 0)
-            send4 = 1;
-        else if(dht_socket < 0)
-            send4 = 0;
-        else
-            send4 = random() % 2;
-
-        if(send4) {
-            int want =
-                dht_socket6 >= 0 && list_free(&v6_new) > 8 ?
-                (WANT4 | WANT6) : 0;
-            if(!list_empty(&v4_new))
-                send_request(&v4_new, 1, list_free(&v4_new) < 8, want);
-            else if(!list_empty(&v4_confirmed))
-                send_request(&v4_confirmed, 0, 0, want);
-        } else {
-            int want =
-                dht_socket >= 0 && list_free(&v4_new) > 8 ?
-                (WANT4 | WANT6) : 0;
-            if(!list_empty(&v6_new))
-                send_request(&v6_new, 1, list_free(&v6_new) < 8, want);
-            else if(!list_empty(&v6_confirmed))
-                send_request(&v6_confirmed, 0, 0, want);
+            now_ms = monotonic_ms();
+            drain(dht_socket >= 0 && FD_ISSET(dht_socket, &readfds),
+                  dht_socket6 >= 0 && FD_ISSET(dht_socket6, &readfds));
         }
     }
-
-    return 0;
 
  usage:
     fprintf(stderr, "dht-bootstrap [-q] [-4] [-6] port [node port...]\n");
