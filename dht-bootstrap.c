@@ -56,12 +56,18 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #define TID_LEN 6
 #define TID_EPOCH_MS 30000
 
-/* How many nodes we track per (family, fresh or confirmed) list.  Bigger
-   lists let a well-resourced server hold and hand out a more diverse set of
-   nodes.  The address hash makes lookups O(1), so this costs memory but not
-   per-packet CPU: nodes are stored in compact wire format, about 36 bytes
-   (IPv4) or 48 bytes (IPv6) per slot.  Must be a power of two. */
-#define CIRCULAR_LIST_SIZE 65536
+/* How many confirmed nodes we keep per family: the pool replies are drawn
+   from.  Bigger lists let a well-resourced server hand out a more diverse
+   set of nodes.  The address hash makes lookups O(1), so this costs memory
+   but not per-packet CPU: nodes are stored in compact wire format, about
+   36 bytes (IPv4) or 48 bytes (IPv6) per slot.  Must be a power of two. */
+#define CONFIRMED_LIST_SIZE 65536
+
+/* How many fresh nodes we queue per family, waiting to be contacted.  This
+   is a work queue drained at CRAWL_PER_SEC, so it is kept to a few seconds'
+   worth: a bigger one would only make us contact nodes long after we heard
+   of them.  Must be a power of two. */
+#define FRESH_LIST_SIZE 1024
 
 /* Request rate limit: burst capacity and steady refill (tokens per second).
    Sized for a server that is meant to answer a high query rate. */
@@ -1210,9 +1216,9 @@ main(int argc, char **argv)
         /* A closed family's zeroed lists simply read as empty. */
         if(families[fam].sock < 0)
             continue;
-        list_init(&families[fam].fresh, CIRCULAR_LIST_SIZE,
+        list_init(&families[fam].fresh, FRESH_LIST_SIZE,
                   families[fam].node_len);
-        list_init(&families[fam].confirmed, CIRCULAR_LIST_SIZE,
+        list_init(&families[fam].confirmed, CONFIRMED_LIST_SIZE,
                   families[fam].node_len);
     }
 
