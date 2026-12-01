@@ -1,4 +1,4 @@
-CFLAGS = -g -Wall
+CFLAGS = -O2 -g -Wall
 LDLIBS =
 
 dht-bootstrap: dht-bootstrap.o
