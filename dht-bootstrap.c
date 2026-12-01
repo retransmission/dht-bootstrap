@@ -79,9 +79,12 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #error CRAWL_PER_SEC must be between 1 and 1000
 #endif
 
-/* With no fresh nodes, crawl a random confirmed node at a random interval
-   below this. */
+/* With no fresh nodes, crawl a random confirmed or bootstrap node at a
+   random interval below this. */
 #define IDLE_CRAWL_MS 30000
+
+/* Bootstrap nodes remembered per family, from the command line. */
+#define MAX_SEEDS 32
 
 /* Datagrams read per socket for each select() wakeup. */
 #define DRAIN_BATCH 64
@@ -412,6 +415,8 @@ struct family {
     struct circular_list fresh, confirmed;
     int64_t last_crawl;
     int64_t idle_ms;
+    unsigned char seeds[MAX_SEEDS][COMPACT6_LEN];
+    int nseeds;
 };
 
 static struct family families[2] = {   /* IPv4, IPv6 */
@@ -1025,7 +1030,10 @@ crawl_due(const struct family *f)
 }
 
 /* Send one request to keep the lists fed: to a fresh node if there is one,
-   else to a random confirmed node. */
+   else to a random confirmed or bootstrap node.  Bootstrap nodes stay in
+   that draw, so they matter while the confirmed list is small (or full of
+   dead nodes) and fade out as it grows.  Their addresses were resolved
+   once, at startup. */
 static void
 crawl(struct family *f)
 {
@@ -1040,9 +1048,10 @@ crawl(struct family *f)
         else
             send_find_node(node, f->node_len, want_both);
         list_drop_head(&f->fresh);
-    } else if(!list_empty(&f->confirmed)) {
-        send_find_node(list_at(&f->confirmed,
-                               rand_below(list_elements(&f->confirmed))),
+    } else if(f->nseeds + list_elements(&f->confirmed) > 0) {
+        const int r = rand_below(f->nseeds + list_elements(&f->confirmed));
+        send_find_node(r < f->nseeds ?
+                       f->seeds[r] : list_at(&f->confirmed, r - f->nseeds),
                        f->node_len, want_both);
     }
 
@@ -1112,7 +1121,7 @@ open_socket(int af, int port)
     return s;
 }
 
-/* Queue the addresses of a bootstrap node given on the command line. */
+/* Remember the addresses of a bootstrap node given on the command line. */
 static void
 add_seed(const char *host, const char *service)
 {
@@ -1134,11 +1143,18 @@ add_seed(const char *host, const char *service)
         unsigned char node[COMPACT6_LEN];
         int node_len = sockaddr_to_compact(infop->ai_addr, infop->ai_addrlen,
                                            node);
-        if(node_len == 0)
+        struct family *f;
+        /* Replies from a martian address would be dropped anyway. */
+        if(node_len == 0 || is_martian(node, node_len))
             continue;
+        f = family_of(node_len);
+        if(f->nseeds >= MAX_SEEDS) {
+            fprintf(stderr, "Too many bootstrap nodes, ignoring %s.\n", host);
+            continue;
+        }
         /* A placeholder id; the node's reply carries the real one. */
         rand_id(node);
-        new_node(node, node_len, 0);
+        memcpy(f->seeds[f->nseeds++], node, node_len);
     }
     freeaddrinfo(info);
 }
@@ -1205,6 +1221,10 @@ main(int argc, char **argv)
 
     for(; i < argc; i += 2)
         add_seed(argv[i], argv[i + 1]);
+    for(fam = 0; fam < 2; fam++) {
+        for(i = 0; i < families[fam].nseeds; i++)
+            new_node(families[fam].seeds[i], families[fam].node_len, 0);
+    }
 
     now_ms = monotonic_ms();
     token_bucket_time = now_ms;
