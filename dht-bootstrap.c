@@ -80,7 +80,7 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #endif
 
 /* With no fresh nodes, crawl a random confirmed node at a random interval
-   below this (below a second while bootstrapping). */
+   below this. */
 #define IDLE_CRAWL_MS 30000
 
 /* Datagrams read per socket for each select() wakeup. */
@@ -1020,11 +1020,8 @@ drain(int ready4, int ready6)
 static int64_t
 crawl_due(const struct family *f)
 {
-    if(!list_empty(&f->fresh))
-        return f->last_crawl + 1000 / CRAWL_PER_SEC;
-    if(list_elements(&f->confirmed) <= 16)
-        return f->last_crawl + f->idle_ms / 30;         /* bootstrapping */
-    return f->last_crawl + f->idle_ms;
+    return f->last_crawl +
+        (list_empty(&f->fresh) ? f->idle_ms : 1000 / CRAWL_PER_SEC);
 }
 
 /* Send one request to keep the lists fed: to a fresh node if there is one,
@@ -1115,7 +1112,7 @@ open_socket(int af, int port)
     return s;
 }
 
-/* Ping the addresses of a bootstrap node given on the command line. */
+/* Queue the addresses of a bootstrap node given on the command line. */
 static void
 add_seed(const char *host, const char *service)
 {
@@ -1137,8 +1134,11 @@ add_seed(const char *host, const char *service)
         unsigned char node[COMPACT6_LEN];
         int node_len = sockaddr_to_compact(infop->ai_addr, infop->ai_addrlen,
                                            node);
-        if(node_len != 0)
-            send_ping(node, node_len);
+        if(node_len == 0)
+            continue;
+        /* A placeholder id; the node's reply carries the real one. */
+        rand_id(node);
+        new_node(node, node_len, 0);
     }
     freeaddrinfo(info);
 }
@@ -1203,11 +1203,10 @@ main(int argc, char **argv)
     if(!quiet)
         dht_debug = stdout;
 
-    now_ms = monotonic_ms();
-
     for(; i < argc; i += 2)
         add_seed(argv[i], argv[i + 1]);
 
+    now_ms = monotonic_ms();
     token_bucket_time = now_ms;
     token_bucket_credit = TOKEN_BUCKET_CAP;
 
