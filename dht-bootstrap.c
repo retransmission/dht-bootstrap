@@ -48,9 +48,13 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #define COMPACT4_LEN (ID_LEN + 4 + 2)
 #define COMPACT6_LEN (ID_LEN + 16 + 2)
 
-/* Our transaction ids are "pn" (ping) or "fn" (find_node), padded to
-   TID_LEN with zeroes. */
-#define TID_LEN 4
+/* Our transaction ids are a keyed hash of the current time epoch and the
+   port and address the request went to.  A reply is only accepted if it
+   matches, so nobody can feed us replies to requests we never sent, or
+   replay one for long.  The hash is not cryptographic, but the key is
+   secret and never leaves the process. */
+#define TID_LEN 6
+#define TID_EPOCH_MS 30000
 
 /* How many nodes we track per (family, fresh or confirmed) list.  Bigger
    lists let a well-resourced server hold and hand out a more diverse set of
@@ -98,6 +102,7 @@ static unsigned char myid[ID_LEN];
 
 static uint64_t rng_state;
 static uint64_t hash_seed;
+static uint64_t tid_key[2];
 
 /* Monotonic time in milliseconds, refreshed at each main-loop wakeup. */
 static int64_t now_ms;
@@ -252,6 +257,33 @@ compact_to_sockaddr(const unsigned char *node, int node_len,
         memcpy(&sin6->sin6_port, node + ID_LEN + 16, 2);
         return sizeof(*sin6);
     }
+}
+
+static void
+make_tid(unsigned char *tid, const unsigned char *node, int node_len,
+         int64_t epoch)
+{
+    uint64_t mac = mix64(hash_bytes(tid_key[0] ^ (uint64_t)epoch,
+                                    node_key(node), node_key_len(node_len)) ^
+                         tid_key[1]);
+    memcpy(tid, &mac, TID_LEN);
+}
+
+/* Accept tids from this epoch or the previous one. */
+static int
+tid_valid(const unsigned char *tid, int tid_len,
+          const unsigned char *node, int node_len)
+{
+    unsigned char expected[TID_LEN];
+    int64_t epoch = now_ms / TID_EPOCH_MS;
+
+    if(tid_len != TID_LEN)
+        return 0;
+    make_tid(expected, node, node_len, epoch);
+    if(memcmp(expected, tid, TID_LEN) == 0)
+        return 1;
+    make_tid(expected, node, node_len, epoch - 1);
+    return memcmp(expected, tid, TID_LEN) == 0;
 }
 
 /* A ring of compact nodes, oldest at head.  Each slot is an int (the next
@@ -545,10 +577,10 @@ wb_send(const struct wbuf *w, const unsigned char *node, int node_len)
 static void
 send_ping(const unsigned char *node, int node_len)
 {
-    static const unsigned char tid[TID_LEN] = "pn";
-    unsigned char buf[128];
+    unsigned char buf[128], tid[TID_LEN];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
     debugf("Sending ping.\n");
+    make_tid(tid, node, node_len, now_ms / TID_EPOCH_MS);
     wb_open(&w, 'a');
     WB_LIT(&w, "e1:q4:ping");
     wb_close(&w, tid, TID_LEN, 'q');
@@ -558,10 +590,10 @@ send_ping(const unsigned char *node, int node_len)
 static void
 send_find_node(const unsigned char *node, int node_len, int want_both)
 {
-    static const unsigned char tid[TID_LEN] = "fn";
-    unsigned char buf[192], target[ID_LEN];
+    unsigned char buf[192], tid[TID_LEN], target[ID_LEN];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
     debugf("Sending find_node.\n");
+    make_tid(tid, node, node_len, now_ms / TID_EPOCH_MS);
     rand_id(target);
     wb_open(&w, 'a');
     WB_LIT(&w, "6:target20:");
@@ -853,26 +885,19 @@ add_nodes(const unsigned char *nodes, int len, int node_len)
 static void
 handle_reply(const struct message *m, const unsigned char *node, int node_len)
 {
-    if(m->tid_len != TID_LEN) {
-        debugf("Broken node truncates transaction ids.\n");
+    if(!tid_valid(m->tid, m->tid_len, node, node_len)) {
+        debugf("Unexpected reply!\n");
         return;
     }
-    if(memcmp(m->tid, "pn", 2) == 0) {
-        debugf("Pong!\n");
-        new_node(node, node_len, 2);
-    } else if(memcmp(m->tid, "fn", 2) == 0) {
-        debugf("Nodes found!\n");
-        if(m->nodes_len % COMPACT4_LEN != 0 ||
-           m->nodes6_len % COMPACT6_LEN != 0) {
-            debugf("Unexpected length for node info!\n");
-            return;
-        }
-        new_node(node, node_len, 2);
-        add_nodes(m->nodes, m->nodes_len, COMPACT4_LEN);
-        add_nodes(m->nodes6, m->nodes6_len, COMPACT6_LEN);
-    } else {
-        debugf("Unexpected reply!\n");
+    if(m->nodes_len % COMPACT4_LEN != 0 ||
+       m->nodes6_len % COMPACT6_LEN != 0) {
+        debugf("Unexpected length for node info!\n");
+        return;
     }
+    debugf("Reply!\n");
+    new_node(node, node_len, 2);
+    add_nodes(m->nodes, m->nodes_len, COMPACT4_LEN);
+    add_nodes(m->nodes6, m->nodes6_len, COMPACT6_LEN);
 }
 
 /* Read and handle one datagram from the given socket.  Returns 1 if a
@@ -1090,7 +1115,7 @@ main(int argc, char **argv)
 {
     int port, quiet = 0, ipv4 = 1, ipv6 = 1;
     int opt, rc, i, fam;
-    uint64_t seeds[2];
+    uint64_t seeds[4];
 
     while((opt = getopt(argc, argv, "q46")) >= 0) {
         switch(opt) {
@@ -1129,6 +1154,8 @@ main(int argc, char **argv)
     read_random(seeds, sizeof(seeds));
     rng_state = seeds[0] | 1;
     hash_seed = seeds[1];
+    tid_key[0] = seeds[2];
+    tid_key[1] = seeds[3];
 
     for(fam = 0; fam < 2; fam++) {
         /* A closed family's zeroed lists simply read as empty. */
