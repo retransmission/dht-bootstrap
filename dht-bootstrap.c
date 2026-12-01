@@ -20,9 +20,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 */
 
-/* For memmem. */
-#define _GNU_SOURCE
-
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
@@ -40,16 +37,6 @@ THE SOFTWARE.
 #include <sys/types.h>
 #include <sys/socket.h>
 #include <netdb.h>
-
-#ifndef HAVE_MEMMEM
-#ifdef __GLIBC__
-#define HAVE_MEMMEM
-#endif
-#endif
-
-#ifndef MSG_CONFIRM
-#define MSG_CONFIRM 0
-#endif
 
 /* We set sin_family to 0 to mark unused slots. */
 #if AF_INET == 0 || AF_INET6 == 0
@@ -73,46 +60,38 @@ THE SOFTWARE.
 #define MAX(x, y) ((x) >= (y) ? (x) : (y))
 #define MIN(x, y) ((x) <= (y) ? (x) : (y))
 
-static int send_ping(struct sockaddr *sa, int salen,
-                     const unsigned char *tid, int tid_len);
-static int send_pong(struct sockaddr *sa, int salen,
-                     const unsigned char *tid, int tid_len);
-static int send_find_node(struct sockaddr *sa, int salen,
-                          const unsigned char *tid, int tid_len,
-                          const unsigned char *target, int want, int confirm);
-static int send_nodes(struct sockaddr *sa, int salen,
-                      const unsigned char *tid, int tid_len,
-                      const unsigned char *nodes, int nodes_len,
-                      const unsigned char *nodes6, int nodes6_len);
-static int send_random_nodes(struct sockaddr *sa, int salen,
-                             const unsigned char *tid, int tid_len,
-                             const unsigned char *id, int want);
-static int send_error(struct sockaddr *sa, int salen,
-                      unsigned char *tid, int tid_len,
-                      int code, const char *message);
+static void send_ping(const struct sockaddr *sa, socklen_t salen,
+                      const unsigned char *tid, int tid_len);
+static void send_find_node(const struct sockaddr *sa, socklen_t salen,
+                           const unsigned char *tid, int tid_len,
+                           const unsigned char *target, int want);
+static void send_reply(const struct sockaddr *sa, socklen_t salen,
+                       const unsigned char *tid, int tid_len, int want);
+static void send_error(const struct sockaddr *sa, socklen_t salen,
+                       const unsigned char *tid, int tid_len,
+                       unsigned code, const char *message);
 
-#define ERROR 0
-#define REPLY 1
-#define PING 2
-#define FIND_NODE 3
-#define GET_PEERS 4
-#define ANNOUNCE_PEER 5
+enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 
 #define WANT4 1
 #define WANT6 2
 
+#define ID_LEN 20
+
+struct message {
+    int type;
+    const unsigned char *tid;
+    int tid_len;
+    const unsigned char *id;    /* ID_LEN bytes, or NULL */
+    const unsigned char *nodes;
+    int nodes_len;
+    const unsigned char *nodes6;
+    int nodes6_len;
+    int want;                   /* WANT4 | WANT6, or -1 if absent */
+};
+
 static int parse_message(const unsigned char *buf, int buflen,
-                         unsigned char *tid_return, int *tid_len,
-                         unsigned char *id_return,
-                         unsigned char *info_hash_return,
-                         unsigned char *target_return,
-                         unsigned short *port_return,
-                         unsigned char *token_return, int *token_len,
-                         unsigned char *nodes_return, int *nodes_len,
-                         unsigned char *nodes6_return, int *nodes6_len,
-                         unsigned char *values_return, int *values_len,
-                         unsigned char *values6_return, int *values6_len,
-                         int *want_return);
+                         struct message *m);
 
 static const unsigned char zeroes[20] = {0};
 static const unsigned char v4prefix[16] = {
@@ -120,8 +99,6 @@ static const unsigned char v4prefix[16] = {
 };
 
 static unsigned char myid[20];
-static int have_v = 0;
-static unsigned char my_v[9];
 
 static int dht_socket = -1;
 static int dht_socket6 = -1;
@@ -403,7 +380,8 @@ list_random(struct circular_list *list, unsigned char *id,
    the node sent a message, 2 if it sent us a reply. */
 
 static int
-new_node(unsigned char *id, struct sockaddr *sa, socklen_t salen, int confirm)
+new_node(const unsigned char *id, struct sockaddr *sa, socklen_t salen,
+         int confirm)
 {
     struct circular_list *list;
 
@@ -480,7 +458,8 @@ send_request(struct circular_list *list, int dopop, int doping, int want)
     if(doping) {
         make_tid(ttid, "pn", 0);
         debugf("Sending ping.\n");
-        return send_ping((struct sockaddr*)&ss, sslen, ttid, 4);
+        send_ping((struct sockaddr*)&ss, sslen, ttid, 4);
+        return 1;
     } else {
         unsigned char id[20];
         int i;
@@ -488,8 +467,8 @@ send_request(struct circular_list *list, int dopop, int doping, int want)
             id[i] = random() & 0xFF;
         make_tid(ttid, "fn", 0);
         debugf("Sending find_node.\n");
-        return send_find_node((struct sockaddr*)&ss, sslen, ttid, 4,
-                              id, want, 0);
+        send_find_node((struct sockaddr*)&ss, sslen, ttid, 4, id, want);
+        return 1;
     }
 }
 
@@ -499,18 +478,14 @@ send_request(struct circular_list *list, int dopop, int doping, int want)
 static int
 process_incoming(int s)
 {
-    int rc, message, i;
-    unsigned char tid[16], id[20], target[20];
-    unsigned char buf[1536], nodes[256], nodes6[1024];
-    int tid_len = 16;
-    int nodes_len = 256, nodes6_len = 1024;
-    int want;
+    unsigned char buf[1536], id[ID_LEN];
     struct sockaddr_storage source_storage;
     struct sockaddr *source = (struct sockaddr*)&source_storage;
     socklen_t sourcelen = sizeof(source_storage);
+    struct message m;
+    int rc, i;
 
-    rc = recvfrom(s, buf, 1536, 0, source, &sourcelen);
-
+    rc = recvfrom(s, buf, sizeof(buf), 0, source, &sourcelen);
     if(rc < 0)
         return 0;
 
@@ -520,59 +495,43 @@ process_incoming(int s)
     if(is_martian(source))
         return 1;
 
-    /* There's a bug in parse_message -- it will happily overflow the
-       buffer if it's not NUL-terminated.  For now, put a NUL at the
-       end of buffers. */
-
-    if(rc < 1536) {
-        buf[rc] = '\0';
-    } else {
+    if(rc >= (int)sizeof(buf)) {
         debugf("Overlong message.\n");
         return 1;
     }
 
-    /* Pass NULL for the fields this bootstrap node never looks at
-       (info_hash, port, token, values) so parse_message skips scanning
-       for them. */
-    message = parse_message(buf, rc, tid, &tid_len, id, NULL,
-                            target, NULL, NULL, NULL,
-                            nodes, &nodes_len, nodes6, &nodes6_len,
-                            NULL, NULL, NULL, NULL,
-                            &want);
-
-    if(message < 0)
+    if(parse_message(buf, rc, &m) < 0)
         return 1;
 
+    /* A message without an id gets an all-zero one. */
+    memcpy(id, m.id ? m.id : zeroes, ID_LEN);
     if(id_cmp(id, myid) == 0) {
         debugf("Received message from self.\n");
         return 1;
     }
 
-    if(message > REPLY) {
-        /* Rate limit requests. */
-        if(!token_bucket()) {
-            debugf("Dropping request due to rate limiting.\n");
-            return 1;
-        }
+    if(m.type != REPLY && !token_bucket()) {
+        debugf("Dropping request due to rate limiting.\n");
+        return 1;
     }
 
-    switch(message) {
+    switch(m.type) {
     case REPLY:
-        if(tid_len != 4) {
+        if(m.tid_len != 4) {
             debugf("Broken node truncates transaction ids.\n");
             return 1;
         }
-        if(tid_match(tid, "pn", NULL)) {
+        if(tid_match(m.tid, "pn", NULL)) {
             debugf("Pong!\n");
             new_node(id, source, sourcelen, 2);
-        } else if(tid_match(tid, "fn", NULL)) {
+        } else if(tid_match(m.tid, "fn", NULL)) {
             debugf("Nodes found!\n");
-            if(nodes_len % 26 != 0 || nodes6_len % 38 != 0) {
+            if(m.nodes_len % 26 != 0 || m.nodes6_len % 38 != 0) {
                 debugf("Unexpected length for node info!\n");
             } else {
                 new_node(id, source, sourcelen, 2);
-                for(i = 0; i < nodes_len / 26; i++) {
-                    unsigned char *ni = nodes + i * 26;
+                for(i = 0; i < m.nodes_len / 26; i++) {
+                    const unsigned char *ni = m.nodes + i * 26;
                     struct sockaddr_in sin;
                     if(id_cmp(ni, myid) == 0)
                         continue;
@@ -580,11 +539,10 @@ process_incoming(int s)
                     sin.sin_family = AF_INET;
                     memcpy(&sin.sin_addr, ni + 20, 4);
                     memcpy(&sin.sin_port, ni + 24, 2);
-                    new_node(ni, (struct sockaddr*)&sin, sizeof(sin),
-                             0);
+                    new_node(ni, (struct sockaddr*)&sin, sizeof(sin), 0);
                 }
-                for(i = 0; i < nodes6_len / 38; i++) {
-                    unsigned char *ni = nodes6 + i * 38;
+                for(i = 0; i < m.nodes6_len / 38; i++) {
+                    const unsigned char *ni = m.nodes6 + i * 38;
                     struct sockaddr_in6 sin6;
                     if(id_cmp(ni, myid) == 0)
                         continue;
@@ -592,8 +550,7 @@ process_incoming(int s)
                     sin6.sin6_family = AF_INET6;
                     memcpy(&sin6.sin6_addr, ni + 20, 16);
                     memcpy(&sin6.sin6_port, ni + 36, 2);
-                    new_node(ni, (struct sockaddr*)&sin6, sizeof(sin6),
-                             0);
+                    new_node(ni, (struct sockaddr*)&sin6, sizeof(sin6), 0);
                 }
             }
         } else {
@@ -601,26 +558,21 @@ process_incoming(int s)
         }
         break;
     case PING:
-        debugf("Ping (%d)!\n", tid_len);
+        debugf("Ping (%d)!\n", m.tid_len);
         new_node(id, source, sourcelen, 1);
         debugf("Sending pong.\n");
-        send_pong(source, sourcelen, tid, tid_len);
+        send_reply(source, sourcelen, m.tid, m.tid_len, 0);
         break;
-
     case FIND_NODE:
     case GET_PEERS:
-        if(message == FIND_NODE)
-            debugf("Find node!\n");
-        else
-            debugf("Get peers!\n");
+        debugf("%s", m.type == FIND_NODE ? "Find node!\n" : "Get peers!\n");
         new_node(id, source, sourcelen, 1);
-        debugf("Sending nodes (%d).\n", want);
-        send_random_nodes(source, sourcelen,
-                          tid, tid_len, target, want);
+        debugf("Sending nodes (%d).\n", m.want);
+        send_reply(source, sourcelen, m.tid, m.tid_len, m.want);
         break;
     case ANNOUNCE_PEER:
         debugf("Announce peer!\n");
-        send_error(source, sourcelen, tid, tid_len,
+        send_error(source, sourcelen, m.tid, m.tid_len,
                    203, "This node doesn't accept announces");
         break;
     }
@@ -835,9 +787,6 @@ main(int argc, char **argv)
         close(fd);
     }
 
-    memcpy(my_v, "1:v4:JB\0\0", 9);
-    have_v = 1;
-
     if(!quiet)
         dht_debug = stdout;
     
@@ -937,34 +886,90 @@ main(int argc, char **argv)
     exit(1);
 }
 
-/* We could use a proper bencoding printer and parser, but the format of
-   DHT messages is fairly stylised, so this seemed simpler. */
+/* Message building.  We could use a proper bencoding printer, but the
+   format of DHT messages is fairly stylised, so this seemed simpler.  Any
+   overflow sets err and turns the rest into no-ops. */
 
-#define CHECK(offset, delta, size)                      \
-    if(delta < 0 || offset + delta > size) goto fail
+struct wbuf {
+    unsigned char *buf;
+    int len;
+    int cap;
+    int err;
+};
 
-#define INC(offset, delta, size)                        \
-    CHECK(offset, delta, size);                         \
-    offset += delta
-
-#define COPY(buf, offset, src, delta, size)             \
-    CHECK(offset, delta, size);                         \
-    memcpy(buf + offset, src, delta);                   \
-    offset += delta;
-
-#define ADD_V(buf, offset, size)                        \
-    if(have_v) {                                        \
-        COPY(buf, offset, my_v, sizeof(my_v), size);    \
+static unsigned char *
+wb_reserve(struct wbuf *w, int n)
+{
+    unsigned char *p;
+    if(w->err || n > w->cap - w->len) {
+        w->err = 1;
+        return NULL;
     }
+    p = w->buf + w->len;
+    w->len += n;
+    return p;
+}
 
-static int
-dht_send(const void *buf, size_t len, int flags,
-         const struct sockaddr *sa, int salen)
+static void
+wb_put(struct wbuf *w, const void *src, int n)
+{
+    unsigned char *p = wb_reserve(w, n);
+    if(p && n > 0)
+        memcpy(p, src, n);
+}
+
+#define WB_LIT(w, s) wb_put((w), (s), (int)sizeof(s) - 1)
+
+static void
+wb_uint(struct wbuf *w, unsigned v)
+{
+    char tmp[10];
+    int n = sizeof(tmp);
+    do {
+        tmp[--n] = '0' + v % 10;
+        v /= 10;
+    } while(v);
+    wb_put(w, tmp + n, sizeof(tmp) - n);
+}
+
+static void
+wb_string(struct wbuf *w, const void *s, int len)
+{
+    wb_uint(w, len);
+    WB_LIT(w, ":");
+    wb_put(w, s, len);
+}
+
+/* "d1:<kind>d2:id20:<myid>": opens the message and its argument (kind 'a')
+   or reply (kind 'r') dictionary. */
+static void
+wb_open(struct wbuf *w, char kind)
+{
+    WB_LIT(w, "d1:");
+    wb_put(w, &kind, 1);
+    WB_LIT(w, "d2:id20:");
+    wb_put(w, myid, ID_LEN);
+}
+
+/* "1:t<tid>1:v<version>1:y1:<y>e": closes the message. */
+static void
+wb_close(struct wbuf *w, const unsigned char *tid, int tid_len, char y)
+{
+    WB_LIT(w, "1:t");
+    wb_string(w, tid, tid_len);
+    WB_LIT(w, "1:v4:JB\0\0");
+    WB_LIT(w, "1:y1:");
+    wb_put(w, &y, 1);
+    WB_LIT(w, "e");
+}
+
+static void
+wb_send(const struct wbuf *w, const struct sockaddr *sa, socklen_t salen)
 {
     int s;
 
-    if(salen == 0)
-        abort();
+    if(w->err)
+        return;
 
     if(sa->sa_family == AF_INET)
         s = dht_socket;
@@ -973,114 +978,43 @@ dht_send(const void *buf, size_t len, int flags,
     else
         s = -1;
 
-    if(s < 0) {
-        errno = EAFNOSUPPORT;
-        return -1;
-    }
-
-    return sendto(s, buf, len, flags, sa, salen);
+    if(s >= 0)
+        sendto(s, w->buf, w->len, 0, sa, salen);
 }
 
-int
-send_ping(struct sockaddr *sa, int salen,
+static void
+send_ping(const struct sockaddr *sa, socklen_t salen,
           const unsigned char *tid, int tid_len)
 {
-    char buf[512];
-    int i = 0, rc;
-    rc = snprintf(buf + i, 512 - i, "d1:ad2:id20:"); INC(i, rc, 512);
-    COPY(buf, i, myid, 20, 512);
-    rc = snprintf(buf + i, 512 - i, "e1:q4:ping1:t%d:", tid_len);
-    INC(i, rc, 512);
-    COPY(buf, i, tid, tid_len, 512);
-    ADD_V(buf, i, 512);
-    rc = snprintf(buf + i, 512 - i, "1:y1:qe"); INC(i, rc, 512);
-    return dht_send(buf, i, 0, sa, salen);
-
- fail:
-    errno = ENOSPC;
-    return -1;
+    unsigned char buf[128];
+    struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    wb_open(&w, 'a');
+    WB_LIT(&w, "e1:q4:ping");
+    wb_close(&w, tid, tid_len, 'q');
+    wb_send(&w, sa, salen);
 }
 
-int
-send_pong(struct sockaddr *sa, int salen,
-          const unsigned char *tid, int tid_len)
-{
-    char buf[512];
-    int i = 0, rc;
-    rc = snprintf(buf + i, 512 - i, "d1:rd2:id20:"); INC(i, rc, 512);
-    COPY(buf, i, myid, 20, 512);
-    rc = snprintf(buf + i, 512 - i, "e1:t%d:", tid_len); INC(i, rc, 512);
-    COPY(buf, i, tid, tid_len, 512);
-    ADD_V(buf, i, 512);
-    rc = snprintf(buf + i, 512 - i, "1:y1:re"); INC(i, rc, 512);
-    return dht_send(buf, i, 0, sa, salen);
-
- fail:
-    errno = ENOSPC;
-    return -1;
-}
-
-int
-send_find_node(struct sockaddr *sa, int salen,
+static void
+send_find_node(const struct sockaddr *sa, socklen_t salen,
                const unsigned char *tid, int tid_len,
-               const unsigned char *target, int want, int confirm)
+               const unsigned char *target, int want)
 {
-    char buf[512];
-    int i = 0, rc;
-    rc = snprintf(buf + i, 512 - i, "d1:ad2:id20:"); INC(i, rc, 512);
-    COPY(buf, i, myid, 20, 512);
-    rc = snprintf(buf + i, 512 - i, "6:target20:"); INC(i, rc, 512);
-    COPY(buf, i, target, 20, 512);
+    unsigned char buf[192];
+    struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    wb_open(&w, 'a');
+    WB_LIT(&w, "6:target20:");
+    wb_put(&w, target, ID_LEN);
     if(want > 0) {
-        rc = snprintf(buf + i, 512 - i, "4:wantl%s%se",
-                      (want & WANT4) ? "2:n4" : "",
-                      (want & WANT6) ? "2:n6" : "");
-        INC(i, rc, 512);
+        WB_LIT(&w, "4:wantl");
+        if(want & WANT4)
+            WB_LIT(&w, "2:n4");
+        if(want & WANT6)
+            WB_LIT(&w, "2:n6");
+        WB_LIT(&w, "e");
     }
-    rc = snprintf(buf + i, 512 - i, "e1:q9:find_node1:t%d:", tid_len);
-    INC(i, rc, 512);
-    COPY(buf, i, tid, tid_len, 512);
-    ADD_V(buf, i, 512);
-    rc = snprintf(buf + i, 512 - i, "1:y1:qe"); INC(i, rc, 512);
-    return dht_send(buf, i, confirm ? MSG_CONFIRM : 0, sa, salen);
-
- fail:
-    errno = ENOSPC;
-    return -1;
-}
-
-int
-send_nodes(struct sockaddr *sa, int salen,
-           const unsigned char *tid, int tid_len,
-           const unsigned char *nodes, int nodes_len,
-           const unsigned char *nodes6, int nodes6_len)
-{
-    char buf[2048];
-    int i = 0, rc;
-
-    rc = snprintf(buf + i, 2048 - i, "d1:rd2:id20:"); INC(i, rc, 2048);
-    COPY(buf, i, myid, 20, 2048);
-    if(nodes_len > 0) {
-        rc = snprintf(buf + i, 2048 - i, "5:nodes%d:", nodes_len);
-        INC(i, rc, 2048);
-        COPY(buf, i, nodes, nodes_len, 2048);
-    }
-    if(nodes6_len > 0) {
-         rc = snprintf(buf + i, 2048 - i, "6:nodes6%d:", nodes6_len);
-         INC(i, rc, 2048);
-         COPY(buf, i, nodes6, nodes6_len, 2048);
-    }
-
-    rc = snprintf(buf + i, 2048 - i, "e1:t%d:", tid_len); INC(i, rc, 2048);
-    COPY(buf, i, tid, tid_len, 2048);
-    ADD_V(buf, i, 2048);
-    rc = snprintf(buf + i, 2048 - i, "1:y1:re"); INC(i, rc, 2048);
-
-    return dht_send(buf, i, 0, sa, salen);
-
- fail:
-    errno = ENOSPC;
-    return -1;
+    WB_LIT(&w, "e1:q9:find_node");
+    wb_close(&w, tid, tid_len, 'q');
+    wb_send(&w, sa, salen);
 }
 
 static int
@@ -1128,304 +1062,242 @@ buffer_random_nodes(int af, unsigned char *nodes)
     return n;
 }
 
-int
-send_random_nodes(struct sockaddr *sa, int salen,
-                  const unsigned char *tid, int tid_len,
-                  const unsigned char *id, int want)
+/* Reply to a ping (want == 0) or find_node/get_peers.  A negative want means
+   the querier didn't say: give it nodes of its own family. */
+static void
+send_reply(const struct sockaddr *sa, socklen_t salen,
+           const unsigned char *tid, int tid_len, int want)
 {
-    unsigned char nodes[NODES_PER_REPLY * 26];
-    unsigned char nodes6[NODES_PER_REPLY * 38];
-    int numnodes = 0, numnodes6 = 0;
+    unsigned char buf[2048];
+    unsigned char nodes[NODES_PER_REPLY * 26], nodes6[NODES_PER_REPLY * 38];
+    struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    int n;
 
     if(want < 0)
         want = sa->sa_family == AF_INET ? WANT4 : WANT6;
 
-    if((want & WANT4))
-        numnodes = buffer_random_nodes(AF_INET, nodes);
-
-    if((want & WANT6))
-        numnodes6 = buffer_random_nodes(AF_INET6, nodes6);
-
-    return send_nodes(sa, salen, tid, tid_len,
-                      nodes, numnodes * 26,
-                      nodes6, numnodes6 * 38);
+    wb_open(&w, 'r');
+    if(want & WANT4) {
+        n = buffer_random_nodes(AF_INET, nodes);
+        if(n > 0) {
+            WB_LIT(&w, "5:nodes");
+            wb_string(&w, nodes, n * 26);
+        }
+    }
+    if(want & WANT6) {
+        n = buffer_random_nodes(AF_INET6, nodes6);
+        if(n > 0) {
+            WB_LIT(&w, "6:nodes6");
+            wb_string(&w, nodes6, n * 38);
+        }
+    }
+    WB_LIT(&w, "e");
+    wb_close(&w, tid, tid_len, 'r');
+    wb_send(&w, sa, salen);
 }
 
-static int
-send_error(struct sockaddr *sa, int salen,
-           unsigned char *tid, int tid_len,
-           int code, const char *message)
+static void
+send_error(const struct sockaddr *sa, socklen_t salen,
+           const unsigned char *tid, int tid_len,
+           unsigned code, const char *message)
 {
-    char buf[512];
-    int i = 0, rc;
-
-    rc = snprintf(buf + i, 512 - i, "d1:eli%de%d:",
-                  code, (int)strlen(message));
-    INC(i, rc, 512);
-    COPY(buf, i, message, (int)strlen(message), 512);
-    rc = snprintf(buf + i, 512 - i, "e1:t%d:", tid_len); INC(i, rc, 512);
-    COPY(buf, i, tid, tid_len, 512);
-    ADD_V(buf, i, 512);
-    rc = snprintf(buf + i, 512 - i, "1:y1:ee"); INC(i, rc, 512);
-    return dht_send(buf, i, 0, sa, salen);
-
- fail:
-    errno = ENOSPC;
-    return -1;
+    unsigned char buf[256];
+    struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    WB_LIT(&w, "d1:eli");
+    wb_uint(&w, code);
+    WB_LIT(&w, "e");
+    wb_string(&w, message, strlen(message));
+    WB_LIT(&w, "e");
+    wb_close(&w, tid, tid_len, 'e');
+    wb_send(&w, sa, salen);
 }
 
-#undef CHECK
-#undef INC
-#undef COPY
-#undef ADD_V
+/* Message parsing: a bounds-checked walk over the bencoded dictionary.
+   Every returned pointer points into the receive buffer. */
 
-#ifndef HAVE_MEMMEM
-static void *
-memmem(const void *haystack, size_t haystacklen,
-       const void *needle, size_t needlelen)
+#define KEY_IS(k, klen, lit) \
+    ((klen) == (int)sizeof(lit) - 1 && memcmp((k), (lit), (klen)) == 0)
+
+/* Parse "<len>:<bytes>" at p.  Returns the position after it, or NULL if it
+   is malformed or runs past e. */
+static const unsigned char *
+bdecode_string(const unsigned char *p, const unsigned char *e,
+               const unsigned char **s, int *len)
 {
-    const char *h = haystack;
-    const char *n = needle;
-    size_t i;
+    int n = 0;
+    if(p >= e || *p < '0' || *p > '9')
+        return NULL;
+    while(p < e && *p >= '0' && *p <= '9') {
+        n = n * 10 + (*p - '0');
+        if(n > e - p)
+            return NULL;
+        p++;
+    }
+    if(p >= e || *p != ':')
+        return NULL;
+    p++;
+    if(n > e - p)
+        return NULL;
+    *s = p;
+    *len = n;
+    return p + n;
+}
 
-    /* size_t is unsigned */
-    if(needlelen > haystacklen)
+/* Skip one value of any type. */
+static const unsigned char *
+bdecode_skip(const unsigned char *p, const unsigned char *e, int depth)
+{
+    const unsigned char *s;
+    int len;
+
+    if(p >= e || depth > 32)
         return NULL;
 
-    for(i = 0; i <= haystacklen - needlelen; i++) {
-        if(memcmp(h + i, n, needlelen) == 0)
-            return (void*)(h + i);
+    switch(*p) {
+    case 'i':
+        p = memchr(p, 'e', e - p);
+        return p ? p + 1 : NULL;
+    case 'l':
+    case 'd':
+        p++;
+        while(p < e && *p != 'e') {
+            p = bdecode_skip(p, e, depth + 1);
+            if(p == NULL)
+                return NULL;
+        }
+        return p < e ? p + 1 : NULL;
+    default:
+        return bdecode_string(p, e, &s, &len);
     }
-    return NULL;
 }
-#endif
+
+/* Parse the list after "want" at p (which points at 'l'). */
+static const unsigned char *
+parse_want(const unsigned char *p, const unsigned char *e, int *want)
+{
+    *want = 0;
+    p++;
+    while(p < e && *p != 'e') {
+        const unsigned char *v;
+        int vlen;
+
+        if(*p < '0' || *p > '9') {
+            p = bdecode_skip(p, e, 1);
+        } else {
+            p = bdecode_string(p, e, &v, &vlen);
+            if(p == NULL)
+                return NULL;
+            if(KEY_IS(v, vlen, "n4"))
+                *want |= WANT4;
+            else if(KEY_IS(v, vlen, "n6"))
+                *want |= WANT6;
+            else
+                debugf("eek... unexpected want flag\n");
+        }
+        if(p == NULL)
+            return NULL;
+    }
+    return p < e ? p + 1 : NULL;
+}
+
+/* Parse the "a" or "r" dictionary at p, for a message of type m->type. */
+static int
+parse_body(const unsigned char *p, const unsigned char *e, struct message *m)
+{
+    const int is_query = m->type == FIND_NODE || m->type == GET_PEERS;
+
+    p++;                        /* 'd' */
+    while(p < e && *p != 'e') {
+        const unsigned char *k, *v;
+        int klen, vlen;
+
+        p = bdecode_string(p, e, &k, &klen);
+        if(p == NULL)
+            return -1;
+
+        if(KEY_IS(k, klen, "id")) {
+            p = bdecode_string(p, e, &v, &vlen);
+            if(p && vlen == ID_LEN)
+                m->id = v;
+        } else if(m->type == REPLY && KEY_IS(k, klen, "nodes")) {
+            p = bdecode_string(p, e, &m->nodes, &m->nodes_len);
+        } else if(m->type == REPLY && KEY_IS(k, klen, "nodes6")) {
+            p = bdecode_string(p, e, &m->nodes6, &m->nodes6_len);
+        } else if(is_query && KEY_IS(k, klen, "want") &&
+                  p < e && *p == 'l') {
+            p = parse_want(p, e, &m->want);
+        } else {
+            p = bdecode_skip(p, e, 1);
+        }
+        if(p == NULL)
+            return -1;
+    }
+    return p < e ? 0 : -1;
+}
 
 static int
-parse_message(const unsigned char *buf, int buflen,
-              unsigned char *tid_return, int *tid_len,
-              unsigned char *id_return, unsigned char *info_hash_return,
-              unsigned char *target_return, unsigned short *port_return,
-              unsigned char *token_return, int *token_len,
-              unsigned char *nodes_return, int *nodes_len,
-              unsigned char *nodes6_return, int *nodes6_len,
-              unsigned char *values_return, int *values_len,
-              unsigned char *values6_return, int *values6_len,
-              int *want_return)
+parse_message(const unsigned char *buf, int buflen, struct message *m)
 {
-    const unsigned char *p;
-    int message;
+    const unsigned char *p = buf, *e = buf + buflen;
+    const unsigned char *y = NULL, *q = NULL, *a = NULL, *r = NULL, *body;
+    int ylen = 0, qlen = 0;
 
-    /* This code will happily crash if the buffer is not NUL-terminated. */
-    if(buf[buflen] != '\0') {
-        debugf("Eek!  parse_message with unterminated buffer.\n");
+    memset(m, 0, sizeof(*m));
+    m->want = -1;
+
+    if(p >= e || *p != 'd')
         return -1;
-    }
+    p++;
+    while(p < e && *p != 'e') {
+        const unsigned char *k;
+        int klen;
 
-#define CHECK(ptr, len)                                                 \
-    if(((unsigned char*)ptr) + (len) > (buf) + (buflen)) goto overflow;
+        p = bdecode_string(p, e, &k, &klen);
+        if(p == NULL)
+            return -1;
 
-    /* Work out the message type up front so the field extraction below can
-       skip anything this type does not carry -- target/want only appear in
-       find_node/get_peers queries, nodes/nodes6 only in replies. */
-    if(memmem(buf, buflen, "1:y1:r", 6))
-        message = REPLY;
-    else if(memmem(buf, buflen, "1:y1:e", 6))
-        message = ERROR;
-    else if(!memmem(buf, buflen, "1:y1:q", 6))
-        return -1;
-    else if(memmem(buf, buflen, "1:q4:ping", 9))
-        message = PING;
-    else if(memmem(buf, buflen, "1:q9:find_node", 14))
-        message = FIND_NODE;
-    else if(memmem(buf, buflen, "1:q9:get_peers", 14))
-        message = GET_PEERS;
-    else if(memmem(buf, buflen, "1:q13:announce_peer", 19))
-        message = ANNOUNCE_PEER;
-    else
-        return -1;
-
-    if(tid_return) {
-        p = memmem(buf, buflen, "1:t", 3);
-        if(p) {
-            long l;
-            char *q;
-            l = strtol((char*)p + 3, &q, 10);
-            if(q && *q == ':' && l > 0 && l < *tid_len) {
-                CHECK(q + 1, l);
-                memcpy(tid_return, q + 1, l);
-                *tid_len = l;
-            } else
-                *tid_len = 0;
-        } else
-            *tid_len = 0;
-    }
-    if(id_return) {
-        p = memmem(buf, buflen, "2:id20:", 7);
-        if(p) {
-            CHECK(p + 7, 20);
-            memcpy(id_return, p + 7, 20);
+        if(KEY_IS(k, klen, "t")) {
+            p = bdecode_string(p, e, &m->tid, &m->tid_len);
+        } else if(KEY_IS(k, klen, "y")) {
+            p = bdecode_string(p, e, &y, &ylen);
+        } else if(KEY_IS(k, klen, "q")) {
+            p = bdecode_string(p, e, &q, &qlen);
         } else {
-            memset(id_return, 0, 20);
-        }
-    }
-    if(info_hash_return) {
-        p = memmem(buf, buflen, "9:info_hash20:", 14);
-        if(p) {
-            CHECK(p + 14, 20);
-            memcpy(info_hash_return, p + 14, 20);
-        } else {
-            memset(info_hash_return, 0, 20);
-        }
-    }
-    if(port_return) {
-        p = memmem(buf, buflen, "porti", 5);
-        if(p) {
-            long l;
-            char *q;
-            l = strtol((char*)p + 5, &q, 10);
-            if(q && *q == 'e' && l > 0 && l < 0x10000)
-                *port_return = l;
-            else
-                *port_return = 0;
-        } else
-            *port_return = 0;
-    }
-    if(target_return && (message == FIND_NODE || message == GET_PEERS)) {
-        p = memmem(buf, buflen, "6:target20:", 11);
-        if(p) {
-            CHECK(p + 11, 20);
-            memcpy(target_return, p + 11, 20);
-        } else {
-            memset(target_return, 0, 20);
-        }
-    } else if(target_return) {
-        memset(target_return, 0, 20);
-    }
-    if(token_return) {
-        p = memmem(buf, buflen, "5:token", 7);
-        if(p) {
-            long l;
-            char *q;
-            l = strtol((char*)p + 7, &q, 10);
-            if(q && *q == ':' && l > 0 && l < *token_len) {
-                CHECK(q + 1, l);
-                memcpy(token_return, q + 1, l);
-                *token_len = l;
-            } else
-                *token_len = 0;
-        } else
-            *token_len = 0;
-    }
-
-    if(nodes_len && message == REPLY) {
-        p = memmem(buf, buflen, "5:nodes", 7);
-        if(p) {
-            long l;
-            char *q;
-            l = strtol((char*)p + 7, &q, 10);
-            if(q && *q == ':' && l > 0 && l < *nodes_len) {
-                CHECK(q + 1, l);
-                memcpy(nodes_return, q + 1, l);
-                *nodes_len = l;
-            } else
-                *nodes_len = 0;
-        } else
-            *nodes_len = 0;
-    } else if(nodes_len) {
-        *nodes_len = 0;
-    }
-
-    if(nodes6_len && message == REPLY) {
-        p = memmem(buf, buflen, "6:nodes6", 8);
-        if(p) {
-            long l;
-            char *q;
-            l = strtol((char*)p + 8, &q, 10);
-            if(q && *q == ':' && l > 0 && l < *nodes6_len) {
-                CHECK(q + 1, l);
-                memcpy(nodes6_return, q + 1, l);
-                *nodes6_len = l;
-            } else
-                *nodes6_len = 0;
-        } else
-            *nodes6_len = 0;
-    } else if(nodes6_len) {
-        *nodes6_len = 0;
-    }
-
-    if(values_len || values6_len) {
-        p = memmem(buf, buflen, "6:valuesl", 9);
-        if(p) {
-            int i = p - buf + 9;
-            int j = 0, j6 = 0;
-            while(1) {
-                long l;
-                char *q;
-                l = strtol((char*)buf + i, &q, 10);
-                if(q && *q == ':' && l > 0) {
-                    CHECK(q + 1, l);
-                    if(l == 6) {
-                        if(j + l > *values_len)
-                            break;
-                        i = q + 1 + l - (char*)buf;
-                        memcpy((char*)values_return + j, q + 1, l);
-                        j += l;
-                    } else if(l == 18) {
-                        if(j6 + l > *values6_len)
-                            break;
-                        i = q + 1 + l - (char*)buf;
-                        memcpy((char*)values6_return + j6, q + 1, l);
-                        j6 += l;
-                    } else {
-                        debugf("Received weird value -- %d bytes.\n", (int)l);
-                        i = q + 1 + l - (char*)buf;
-                    }
-                } else {
-                    break;
-                }
+            if(p < e && *p == 'd') {
+                if(KEY_IS(k, klen, "a"))
+                    a = p;
+                else if(KEY_IS(k, klen, "r"))
+                    r = p;
             }
-            if(i >= buflen || buf[i] != 'e')
-                debugf("eek... unexpected end for values.\n");
-            if(values_len)
-                *values_len = j;
-            if(values6_len)
-                *values6_len = j6;
-        } else {
-            *values_len = 0;
-            *values6_len = 0;
+            p = bdecode_skip(p, e, 1);
         }
+        if(p == NULL)
+            return -1;
+    }
+    if(p >= e || y == NULL || ylen != 1)
+        return -1;
+
+    if(y[0] == 'r') {
+        m->type = REPLY;
+        body = r;
+    } else if(y[0] == 'q' && q != NULL) {
+        if(KEY_IS(q, qlen, "ping"))
+            m->type = PING;
+        else if(KEY_IS(q, qlen, "find_node"))
+            m->type = FIND_NODE;
+        else if(KEY_IS(q, qlen, "get_peers"))
+            m->type = GET_PEERS;
+        else if(KEY_IS(q, qlen, "announce_peer"))
+            m->type = ANNOUNCE_PEER;
+        else
+            return -1;
+        body = a;
+    } else {
+        return -1;              /* errors, and anything else */
     }
 
-    if(want_return && (message == FIND_NODE || message == GET_PEERS)) {
-        p = memmem(buf, buflen, "4:wantl", 7);
-        if(p) {
-            int i = p - buf + 7;
-            *want_return = 0;
-            while(buf[i] > '0' && buf[i] <= '9' && buf[i + 1] == ':' &&
-                  i + 2 + buf[i] - '0' < buflen) {
-                CHECK(buf + i + 2, buf[i] - '0');
-                if(buf[i] == '2' && memcmp(buf + i + 2, "n4", 2) == 0)
-                    *want_return |= WANT4;
-                else if(buf[i] == '2' && memcmp(buf + i + 2, "n6", 2) == 0)
-                    *want_return |= WANT6;
-                else
-                    debugf("eek... unexpected want flag (%c)\n", buf[i]);
-                i += 2 + buf[i] - '0';
-            }
-            if(i >= buflen || buf[i] != 'e')
-                debugf("eek... unexpected end for want.\n");
-        } else {
-            *want_return = -1;
-        }
-    } else if(want_return) {
-        *want_return = -1;
-    }
+    if(body && parse_body(body, e, m) < 0)
+        return -1;
 
-#undef CHECK
-
-    return message;
-
- overflow:
-    debugf("Truncated message.\n");
-    return -1;
+    return 0;
 }
