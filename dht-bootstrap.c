@@ -442,7 +442,9 @@ new_node(const unsigned char *node, int node_len, int confirm)
     struct circular_list *list = confirm == 2 ? &f->confirmed : &f->fresh;
     uint64_t hash;
 
-    if(f->sock < 0)
+    if(f->sock < 0 ||
+       memcmp(node, zeroes, ID_LEN) == 0 || memcmp(node, myid, ID_LEN) == 0 ||
+       is_martian(node, node_len))
         return;
 
     /* A node that sends us a request is most probably bootstrapping.
@@ -452,8 +454,11 @@ new_node(const unsigned char *node, int node_len, int confirm)
     if(confirm == 1 && list_free(list) < 32)
         return;
 
+    /* Don't spend crawl effort re-contacting a node we have already
+       confirmed. */
     hash = node_hash(node, node_len);
-    if(list_contains(list, node, hash))
+    if(list_contains(list, node, hash) ||
+       (list == &f->fresh && list_contains(&f->confirmed, node, hash)))
         return;
 
     list_push(list, node, hash);
@@ -605,15 +610,16 @@ send_find_node(const unsigned char *node, int node_len, int want_both)
     wb_send(&w, node, node_len);
 }
 
-/* Append "nodes" or "nodes6" with NODES_PER_REPLY nodes picked at random
-   from the family's confirmed list. */
+/* Append "nodes" or "nodes6" with up to NODES_PER_REPLY distinct nodes
+   picked at random from the family's confirmed list. */
 static void
 wb_random_nodes(struct wbuf *w, const struct family *f)
 {
     const struct circular_list *list = &f->confirmed;
-    int n = list_elements(list), k = n > 0 ? NODES_PER_REPLY : 0;
+    int n = list_elements(list), k = MIN(n, NODES_PER_REPLY);
+    int picked[NODES_PER_REPLY];
     unsigned char *p;
-    int i;
+    int i, j;
 
     if(k == 0)
         return;
@@ -628,9 +634,20 @@ wb_random_nodes(struct wbuf *w, const struct family *f)
     if(p == NULL)
         return;
 
-    for(i = 0; i < k; i++)
-        memcpy(p + i * f->node_len, list_at(list, rand_below(n)),
-               f->node_len);
+    for(i = 0; i < k; i++) {
+        int r;
+        if(n <= NODES_PER_REPLY) {
+            r = i;
+        } else {
+        again:
+            r = rand_below(n);
+            for(j = 0; j < i; j++)
+                if(picked[j] == r)
+                    goto again;
+        }
+        picked[i] = r;
+        memcpy(p + i * f->node_len, list_at(list, r), f->node_len);
+    }
 }
 
 /* Reply to a ping (want == 0) or find_node/get_peers.  A negative want means
@@ -873,12 +890,28 @@ parse_message(const unsigned char *buf, int buflen, struct message *m)
     return 0;
 }
 
+/* Whether an address is worth contacting when another node tells us about
+   it: global unicast only, so we don't spend the crawl on (or send probes
+   to) private, carrier-grade NAT or link-local addresses. */
+static int
+is_global(const unsigned char *node, int node_len)
+{
+    const unsigned char *a = node_key(node);
+    if(node_len == COMPACT6_LEN)
+        return (a[0] & 0xE0) == 0x20;           /* 2000::/3 */
+    return !(a[0] == 10 ||
+             (a[0] == 100 && (a[1] & 0xC0) == 64) ||
+             (a[0] == 169 && a[1] == 254) ||
+             (a[0] == 172 && (a[1] & 0xF0) == 16) ||
+             (a[0] == 192 && a[1] == 168));
+}
+
 static void
 add_nodes(const unsigned char *nodes, int len, int node_len)
 {
     int i;
     for(i = 0; i + node_len <= len; i += node_len)
-        if(memcmp(nodes + i, myid, ID_LEN) != 0)
+        if(is_global(nodes + i, node_len))
             new_node(nodes + i, node_len, 0);
 }
 
@@ -930,7 +963,7 @@ process_incoming(int s)
     if(parse_message(buf, rc, &m) < 0)
         return 1;
 
-    /* A message without an id gets an all-zero one. */
+    /* An id-less message is answered, but new_node() won't store it. */
     memcpy(node, m.id ? m.id : zeroes, ID_LEN);
     if(memcmp(node, myid, ID_LEN) == 0) {
         debugf("Received message from self.\n");
