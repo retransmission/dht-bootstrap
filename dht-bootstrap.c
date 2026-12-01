@@ -950,6 +950,8 @@ handle_reply(const struct message *m, const unsigned char *node, int node_len)
 static int
 process_incoming(int s)
 {
+    static const char query_end[] = "1:y1:qe";
+    const int qlen = sizeof(query_end) - 1;
     unsigned char buf[1536];
     unsigned char node[COMPACT6_LEN];
     struct sockaddr_storage source;
@@ -970,6 +972,15 @@ process_incoming(int s)
     node_len = sockaddr_to_compact((struct sockaddr*)&source, sourcelen, node);
     if(node_len == 0 || is_martian(node, node_len))
         return 1;
+
+    /* Under a flood most queries get dropped; don't parse those.  Keys are
+       sorted, so a well-formed query ends like this.  Anything else is
+       parsed and rate limited below as usual. */
+    if(token_bucket_empty() && rc >= qlen &&
+       memcmp(buf + rc - qlen, query_end, qlen) == 0) {
+        debugf("Dropping request due to rate limiting.\n");
+        return 1;
+    }
 
     if(parse_message(buf, rc, &m) < 0)
         return 1;
