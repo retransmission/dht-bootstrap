@@ -29,47 +29,14 @@ THE SOFTWARE.
 #include <unistd.h>
 #include <time.h>
 #include <fcntl.h>
-#include <sys/time.h>
-#include <arpa/inet.h>
-#include <sys/types.h>
 #include <sys/socket.h>
+#include <sys/select.h>
 #include <netinet/in.h>
-#include <sys/types.h>
-#include <sys/socket.h>
+#include <arpa/inet.h>
 #include <netdb.h>
-
-/* We set sin_family to 0 to mark unused slots. */
-#if AF_INET == 0 || AF_INET6 == 0
-#error You lose
-#endif
-
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L
-/* nothing */
-#elif defined(__GNUC__)
-#define inline __inline
-#if  (__GNUC__ >= 3)
-#define restrict __restrict
-#else
-#define restrict /**/
-#endif
-#else
-#define inline /**/
-#define restrict /**/
-#endif
 
 #define MAX(x, y) ((x) >= (y) ? (x) : (y))
 #define MIN(x, y) ((x) <= (y) ? (x) : (y))
-
-static void send_ping(const struct sockaddr *sa, socklen_t salen,
-                      const unsigned char *tid, int tid_len);
-static void send_find_node(const struct sockaddr *sa, socklen_t salen,
-                           const unsigned char *tid, int tid_len,
-                           const unsigned char *target, int want);
-static void send_reply(const struct sockaddr *sa, socklen_t salen,
-                       const unsigned char *tid, int tid_len, int want);
-static void send_error(const struct sockaddr *sa, socklen_t salen,
-                       const unsigned char *tid, int tid_len,
-                       unsigned code, const char *message);
 
 enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 
@@ -77,77 +44,40 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #define WANT6 2
 
 #define ID_LEN 20
+/* Compact node info, as carried on the wire: id, address, port. */
+#define COMPACT4_LEN (ID_LEN + 4 + 2)
+#define COMPACT6_LEN (ID_LEN + 16 + 2)
 
-struct message {
-    int type;
-    const unsigned char *tid;
-    int tid_len;
-    const unsigned char *id;    /* ID_LEN bytes, or NULL */
-    const unsigned char *nodes;
-    int nodes_len;
-    const unsigned char *nodes6;
-    int nodes6_len;
-    int want;                   /* WANT4 | WANT6, or -1 if absent */
-};
+/* Our transaction ids are "pn" (ping) or "fn" (find_node), padded to
+   TID_LEN with zeroes. */
+#define TID_LEN 4
 
-static int parse_message(const unsigned char *buf, int buflen,
-                         struct message *m);
-
-static const unsigned char zeroes[20] = {0};
-static const unsigned char v4prefix[16] = {
-    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0
-};
-
-static unsigned char myid[20];
-
-static int dht_socket = -1;
-static int dht_socket6 = -1;
-
-struct node {
-    unsigned char id[20];
-    struct sockaddr_storage ss;
-    socklen_t sslen;
-    int hnext;                  /* next node in the same hash bucket, or -1 */
-};
-
-/* How many nodes we track per (family, confirmed) list.  Bigger lists let a
-   well-resourced server hold and hand out a more diverse set of nodes.  With
-   the O(1) address hash this costs memory but not per-packet CPU: each list is
-   CIRCULAR_LIST_SIZE * (sizeof(struct node) + sizeof(int)) bytes, and there are
-   four of them (~43 MB total at 65536).  Must be a power of two: the address
-   hash masks with CIRCULAR_LIST_SIZE - 1. */
+/* How many nodes we track per (family, fresh or confirmed) list.  Bigger
+   lists let a well-resourced server hold and hand out a more diverse set of
+   nodes.  The address hash makes lookups O(1), so this costs memory but not
+   per-packet CPU: nodes are stored in compact wire format, about 36 bytes
+   (IPv4) or 48 bytes (IPv6) per slot.  Must be a power of two. */
 #define CIRCULAR_LIST_SIZE 65536
-
-struct circular_list {
-    int head;
-    int tail;
-    /* Hash index over the addresses currently in the list, so new_node()
-       can reject duplicates in O(1) instead of scanning the whole ring.
-       Each bucket holds the index of a node, chained through node.hnext;
-       -1 marks an empty bucket or chain end. */
-    int hash[CIRCULAR_LIST_SIZE];
-    struct node nodes[CIRCULAR_LIST_SIZE];
-};
-
-struct circular_list v4_new, v6_new, v4_confirmed, v6_confirmed;
 
 /* Request rate limit: burst capacity and steady refill (tokens per second).
    Sized for a server that is meant to answer a high query rate. */
 #define MAX_TOKEN_BUCKET_TOKENS 8000
 #define TOKEN_BUCKET_REFILL_PER_SEC 2000
-
 #define TOKEN_BUCKET_CAP ((int64_t)MAX_TOKEN_BUCKET_TOKENS * 1000)
 
-/* Number of nodes returned in a find_node/get_peers reply, per family. */
-#define NODES_PER_REPLY 16
-
-/* Outbound crawl rate while there are fresh nodes to contact.  This is
+/* Outbound crawl rate per address family while it has fresh nodes to
+   contact.  On the live DHT that is nearly always, so this is the steady
+   rate, and it sets how fast the confirmed lists turn over.  It is
    independent of the inbound load: a busy server must not turn every
    incoming query into an extra outgoing one. */
-#define CRAWL_PER_SEC 200
+#define CRAWL_PER_SEC 100
 #if CRAWL_PER_SEC < 1 || CRAWL_PER_SEC > 1000
 #error CRAWL_PER_SEC must be between 1 and 1000
 #endif
+
+/* With no fresh nodes, crawl a random confirmed node at a random interval
+   below this (below a second while bootstrapping). */
+#define IDLE_CRAWL_MS 30000
 
 /* Datagrams read per socket for each select() wakeup. */
 #define DRAIN_BATCH 64
@@ -156,13 +86,26 @@ struct circular_list v4_new, v6_new, v4_confirmed, v6_confirmed;
    net.core.rmem_max. */
 #define RCVBUF_SIZE (4 * 1024 * 1024)
 
+/* Number of nodes returned in a find_node/get_peers reply, per family. */
+#define NODES_PER_REPLY 16
+
+static const unsigned char zeroes[ID_LEN] = {0};
+static const unsigned char v4prefix[16] = {
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0
+};
+
+static unsigned char myid[ID_LEN];
+
+static uint64_t rng_state;
+static uint64_t hash_seed;
+
 /* Monotonic time in milliseconds, refreshed at each main-loop wakeup. */
 static int64_t now_ms;
 
 static int64_t token_bucket_time;
 static int64_t token_bucket_credit;     /* in thousandths of a token */
 
-FILE *dht_debug = NULL;
+static FILE *dht_debug = NULL;
 
 #ifdef __GNUC__
     __attribute__ ((format (printf, 1, 2)))
@@ -187,232 +130,301 @@ monotonic_ms(void)
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static int
-is_martian(struct sockaddr *sa)
+/* xorshift64*: fast, and good enough for picking nodes and timeouts. */
+static inline uint64_t
+rand64(void)
 {
-    switch(sa->sa_family) {
-    case AF_INET: {
-        struct sockaddr_in *sin = (struct sockaddr_in*)sa;
-        const unsigned char *address = (const unsigned char*)&sin->sin_addr;
-        return sin->sin_port == 0 ||
-            (address[0] == 0) ||
-            (address[0] == 127) ||
-            ((address[0] & 0xE0) == 0xE0);
-    }
-    case AF_INET6: {
-        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)sa;
-        const unsigned char *address = (const unsigned char*)&sin6->sin6_addr;
-        return sin6->sin6_port == 0 ||
-            (address[0] == 0xFF) ||
-            (address[0] == 0xFE && (address[1] & 0xC0) == 0x80) ||
-            (memcmp(address, zeroes, 15) == 0 &&
-             (address[15] == 0 || address[15] == 1)) ||
-            (memcmp(address, v4prefix, 12) == 0);
-    }
-
-    default:
-        return 0;
-    }
+    uint64_t x = rng_state;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    rng_state = x;
+    return x * 0x2545F4914F6CDD1DULL;
 }
 
-/* Forget about the ``XOR-metric''.  An id is just a path from the
-   root of the tree, so bits are numbered from the start. */
-
-static inline int
-id_cmp(const unsigned char *restrict id1, const unsigned char *restrict id2)
+/* Uniform in [0, n), without a division. */
+static inline uint32_t
+rand_below(uint32_t n)
 {
-    /* Memcmp is guaranteed to perform an unsigned comparison. */
-    return memcmp(id1, id2, 20);
+    return (uint32_t)(((rand64() >> 32) * n) >> 32);
 }
-
-/* Our transaction-ids are 4-bytes long, with the first two bytes identi-
-   fying the kind of request, and the remaining two a sequence number in
-   host order. */
 
 static void
-make_tid(unsigned char *tid_return, const char *prefix, unsigned short seqno)
+rand_id(unsigned char *id)
 {
-    tid_return[0] = prefix[0] & 0xFF;
-    tid_return[1] = prefix[1] & 0xFF;
-    memcpy(tid_return + 2, &seqno, 2);
+    uint64_t r[3] = { rand64(), rand64(), rand64() };
+    memcpy(id, r, ID_LEN);
 }
 
-static int
-tid_match(const unsigned char *tid, const char *prefix,
-          unsigned short *seqno_return)
+static inline uint64_t
+mix64(uint64_t x)
 {
-    if(tid[0] == (prefix[0] & 0xFF) && tid[1] == (prefix[1] & 0xFF)) {
-        if(seqno_return)
-            memcpy(seqno_return, tid + 2, 2);
-        return 1;
-    } else
-        return 0;
-}
-
-static inline int
-circular(int from, int to)
-{
-    int x = to - from;
-    if(x < 0)
-        return x + CIRCULAR_LIST_SIZE;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
     return x;
 }
 
-static int
-list_elements(struct circular_list *list)
+/* Seeded hash.  The seed is random per process, so remote peers cannot
+   pick addresses that all land in one bucket. */
+static uint64_t
+hash_bytes(uint64_t seed, const unsigned char *p, int len)
 {
-    return circular(list->head, list->tail);
-}
-
-static int
-list_empty(struct circular_list *list)
-{
-    return list_elements(list) == 0;
-}
-
-static int
-list_free(struct circular_list *list)
-{
-    return circular(list->tail + 1, list->head);
-}
-
-/* The lists live in BSS, so their hash buckets start out zeroed; we must
-   reset them to the -1 empty marker before use. */
-
-static void
-list_init(struct circular_list *list)
-{
-    int i;
-    list->head = list->tail = 0;
-    for(i = 0; i < CIRCULAR_LIST_SIZE; i++)
-        list->hash[i] = -1;
-}
-
-static inline unsigned
-hash_addr(const void *sa, socklen_t salen)
-{
-    const unsigned char *p = sa;
-    unsigned h = 2166136261U;           /* FNV-1a */
-    socklen_t k;
-    for(k = 0; k < salen; k++) {
-        h ^= p[k];
-        h *= 16777619U;
+    uint64_t h = seed ^ (uint64_t)len;
+    while(len > 0) {
+        uint64_t w = 0;
+        int n = MIN(len, 8);
+        memcpy(&w, p, n);
+        h = mix64(h ^ w);
+        p += n;
+        len -= n;
     }
-    return h & (CIRCULAR_LIST_SIZE - 1);
+    return h;
 }
 
-/* Link node `idx` (already populated) into its address bucket. */
-static void
-hash_insert(struct circular_list *list, int idx)
+/* The address and port of a compact node, i.e. what identifies it. */
+static inline const unsigned char *
+node_key(const unsigned char *node)
 {
-    unsigned b = hash_addr(&list->nodes[idx].ss, list->nodes[idx].sslen);
-    list->nodes[idx].hnext = list->hash[b];
-    list->hash[b] = idx;
+    return node + ID_LEN;
 }
 
-/* Unlink node `idx` from its address bucket (called before it is evicted). */
-static void
-hash_remove(struct circular_list *list, int idx)
+static inline int
+node_key_len(int node_len)
 {
-    unsigned b = hash_addr(&list->nodes[idx].ss, list->nodes[idx].sslen);
-    int cur = list->hash[b];
-    int prev = -1;
-    while(cur != -1) {
-        if(cur == idx) {
-            if(prev == -1)
-                list->hash[b] = list->nodes[cur].hnext;
-            else
-                list->nodes[prev].hnext = list->nodes[cur].hnext;
-            return;
-        }
-        prev = cur;
-        cur = list->nodes[cur].hnext;
+    return node_len - ID_LEN;
+}
+
+static int
+is_martian(const unsigned char *node, int node_len)
+{
+    const unsigned char *a = node_key(node);
+    if(node_len == COMPACT4_LEN) {
+        return (a[4] == 0 && a[5] == 0) ||
+            a[0] == 0 || a[0] == 127 || (a[0] & 0xE0) == 0xE0;
+    } else {
+        return (a[16] == 0 && a[17] == 0) ||
+            a[0] == 0xFF ||
+            (a[0] == 0xFE && (a[1] & 0xC0) == 0x80) ||
+            (memcmp(a, zeroes, 15) == 0 && (a[15] == 0 || a[15] == 1)) ||
+            memcmp(a, v4prefix, 12) == 0;
     }
 }
 
+/* Fill the address part of a compact node from a socket address.  Returns
+   the compact length, or 0 for an unsupported address. */
 static int
-list_contains(struct circular_list *list, struct sockaddr *sa, socklen_t salen)
+sockaddr_to_compact(const struct sockaddr *sa, socklen_t salen,
+                    unsigned char *node)
 {
-    unsigned b = hash_addr(sa, salen);
-    int cur = list->hash[b];
-    while(cur != -1) {
-        struct node *n = &list->nodes[cur];
-        if(n->sslen == salen && memcmp(&n->ss, sa, salen) == 0)
-            return 1;
-        cur = n->hnext;
+    if(sa->sa_family == AF_INET && salen >= sizeof(struct sockaddr_in)) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in*)sa;
+        memcpy(node + ID_LEN, &sin->sin_addr, 4);
+        memcpy(node + ID_LEN + 4, &sin->sin_port, 2);
+        return COMPACT4_LEN;
+    }
+    if(sa->sa_family == AF_INET6 && salen >= sizeof(struct sockaddr_in6)) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6*)sa;
+        memcpy(node + ID_LEN, &sin6->sin6_addr, 16);
+        memcpy(node + ID_LEN + 16, &sin6->sin6_port, 2);
+        return COMPACT6_LEN;
     }
     return 0;
 }
 
-static int
-list_pop(struct circular_list *list,
-         struct sockaddr_storage *ss, socklen_t *sslen)
+static socklen_t
+compact_to_sockaddr(const unsigned char *node, int node_len,
+                    struct sockaddr_storage *ss)
 {
-    if(list->head == list->tail)
-        return 0;
+    memset(ss, 0, sizeof(*ss));
+    if(node_len == COMPACT4_LEN) {
+        struct sockaddr_in *sin = (struct sockaddr_in*)ss;
+        sin->sin_family = AF_INET;
+        memcpy(&sin->sin_addr, node + ID_LEN, 4);
+        memcpy(&sin->sin_port, node + ID_LEN + 4, 2);
+        return sizeof(*sin);
+    } else {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)ss;
+        sin6->sin6_family = AF_INET6;
+        memcpy(&sin6->sin6_addr, node + ID_LEN, 16);
+        memcpy(&sin6->sin6_port, node + ID_LEN + 16, 2);
+        return sizeof(*sin6);
+    }
+}
 
-    memcpy(ss, &list->nodes[list->head].ss, list->nodes[list->head].sslen);
-    *sslen = list->nodes[list->head].sslen;
-    hash_remove(list, list->head);
-    list->head = (list->head + 1) % CIRCULAR_LIST_SIZE;
-    return 1;
+/* A ring of compact nodes, oldest at head.  Each slot is an int (the next
+   slot in the same hash bucket, or -1) followed by the compact node, padded
+   to keep the int aligned.  The hash index lets new_node() reject duplicate
+   addresses in O(1). */
+
+struct circular_list {
+    int head;
+    int tail;
+    int mask;                   /* size - 1 */
+    int node_len;
+    int stride;
+    int *hash;
+    unsigned char *slots;
+};
+
+static inline int *
+slot_next(const struct circular_list *list, int i)
+{
+    return (int*)(list->slots + (size_t)i * list->stride);
+}
+
+static inline unsigned char *
+slot_node(const struct circular_list *list, int i)
+{
+    return list->slots + (size_t)i * list->stride + sizeof(int);
+}
+
+static inline int
+list_elements(const struct circular_list *list)
+{
+    return (list->tail - list->head) & list->mask;
+}
+
+static inline int
+list_empty(const struct circular_list *list)
+{
+    return list->head == list->tail;
+}
+
+static inline int
+list_free(const struct circular_list *list)
+{
+    return list->mask - list_elements(list);
+}
+
+/* The n-th oldest node. */
+static inline unsigned char *
+list_at(const struct circular_list *list, int n)
+{
+    return slot_node(list, (list->head + n) & list->mask);
+}
+
+static void
+list_init(struct circular_list *list, int size, int node_len)
+{
+    int i;
+    list->head = list->tail = 0;
+    list->mask = size - 1;
+    list->node_len = node_len;
+    list->stride = (sizeof(int) + node_len + sizeof(int) - 1) &
+        ~(sizeof(int) - 1);
+    list->hash = malloc(size * sizeof(int));
+    list->slots = malloc((size_t)size * list->stride);
+    if(list->hash == NULL || list->slots == NULL) {
+        perror("malloc");
+        exit(1);
+    }
+    for(i = 0; i < size; i++)
+        list->hash[i] = -1;
+}
+
+static inline uint64_t
+node_hash(const unsigned char *node, int node_len)
+{
+    return hash_bytes(hash_seed, node_key(node), node_key_len(node_len));
 }
 
 static int
-list_random(struct circular_list *list, unsigned char *id,
-            struct sockaddr_storage *ss, socklen_t *sslen)
+list_contains(const struct circular_list *list, const unsigned char *node,
+              uint64_t hash)
 {
-    int n;
-    if(list->head == list->tail)
-        return 0;
-
-    n = random() % list_elements(list);
-    n = (list->head + n) % CIRCULAR_LIST_SIZE;
-
-    if(id)
-        memcpy(id, &list->nodes[n].id, 20);
-    memcpy(ss, &list->nodes[n].ss, list->nodes[n].sslen);
-    *sslen = list->nodes[n].sslen;
-    return 1;
+    int i;
+    for(i = list->hash[hash & list->mask]; i != -1; i = *slot_next(list, i)) {
+        if(memcmp(node_key(slot_node(list, i)), node_key(node),
+                  node_key_len(list->node_len)) == 0)
+            return 1;
+    }
+    return 0;
 }
 
-/* We just learnt about a node, not necessarily a new one.  Confirm is 1 if
-   the node sent a message, 2 if it sent us a reply. */
-
-static int
-new_node(const unsigned char *id, struct sockaddr *sa, socklen_t salen,
-         int confirm)
+/* Drop the oldest node, unlinking it from its hash bucket. */
+static void
+list_drop_head(struct circular_list *list)
 {
-    struct circular_list *list;
+    int *link = &list->hash[node_hash(slot_node(list, list->head),
+                                      list->node_len) & list->mask];
+    while(*link != -1 && *link != list->head)
+        link = slot_next(list, *link);
+    if(*link != -1)
+        *link = *slot_next(list, list->head);
+    list->head = (list->head + 1) & list->mask;
+}
 
-    if(sa->sa_family == AF_INET)
-        list = confirm >= 2 ? &v4_confirmed : &v4_new;
-    else if(sa->sa_family == AF_INET6)
-        list = confirm >= 2 ? &v6_confirmed : &v6_new;
-    else
-        abort();
+static void
+list_push(struct circular_list *list, const unsigned char *node,
+          uint64_t hash)
+{
+    const unsigned bucket = hash & list->mask;
+    memcpy(slot_node(list, list->tail), node, list->node_len);
+    *slot_next(list, list->tail) = list->hash[bucket];
+    list->hash[bucket] = list->tail;
+    list->tail = (list->tail + 1) & list->mask;
+    if(list->head == list->tail)
+        list_drop_head(list);
+}
+
+/* Per address family state.  The fresh list holds nodes we have heard of
+   but not heard from; the confirmed list holds nodes that answered us and
+   is what we hand out. */
+
+struct family {
+    int sock;
+    int node_len;
+    struct circular_list fresh, confirmed;
+    int64_t last_crawl;
+    int64_t idle_ms;
+};
+
+static struct family families[2] = {   /* IPv4, IPv6 */
+    { .node_len = COMPACT4_LEN },
+    { .node_len = COMPACT6_LEN },
+};
+
+static inline struct family *
+family_of(int node_len)
+{
+    return &families[node_len == COMPACT6_LEN];
+}
+
+static inline struct family *
+other_family(const struct family *f)
+{
+    return &families[f == &families[0]];
+}
+
+/* We just learnt about a node, not necessarily a new one.  Confirm is 0 if
+   another node told us about it, 1 if it sent us a message, 2 if it sent us
+   a reply. */
+
+static void
+new_node(const unsigned char *node, int node_len, int confirm)
+{
+    struct family *f = family_of(node_len);
+    struct circular_list *list = confirm == 2 ? &f->confirmed : &f->fresh;
+    uint64_t hash;
+
+    if(f->sock < 0)
+        return;
 
     /* A node that sends us a request is most probably bootstrapping.
        We want to avoid getting our tables full of very young nodes -- only
        include such a node if we have plenty of space. */
 
     if(confirm == 1 && list_free(list) < 32)
-        return 0;
+        return;
 
-    if(list_contains(list, sa, salen))
-        return 0;
+    hash = node_hash(node, node_len);
+    if(list_contains(list, node, hash))
+        return;
 
-    memcpy(&list->nodes[list->tail].id, id, 20);
-    memcpy(&list->nodes[list->tail].ss, sa, salen);
-    list->nodes[list->tail].sslen = salen;
-    hash_insert(list, list->tail);
-    list->tail = (list->tail + 1) % CIRCULAR_LIST_SIZE;
-    if(list->head == list->tail) {
-        hash_remove(list, list->head);
-        list->head = (list->head + 1) % CIRCULAR_LIST_SIZE;
-    }
-
-    return 1;
+    list_push(list, node, hash);
 }
 
 static void
@@ -425,465 +437,19 @@ token_bucket_refill(void)
             TOKEN_BUCKET_CAP);
 }
 
+static inline int
+token_bucket_empty(void)
+{
+    return token_bucket_credit < 1000;
+}
+
 static int
 token_bucket(void)
 {
-    if(token_bucket_credit < 1000)
+    if(token_bucket_empty())
         return 0;
     token_bucket_credit -= 1000;
     return 1;
-}
-
-static int
-send_request(struct circular_list *list, int dopop, int doping, int want)
-{
-    unsigned char ttid[4];
-    struct sockaddr_storage ss;
-    socklen_t sslen;
-    int rc;
-
-    if(list_empty(list))
-        return 0;
-
-    if(dopop) {
-        rc = list_pop(list, &ss, &sslen);
-        if(rc == 0)
-            return 0;
-    } else {
-        rc = list_random(list, NULL, &ss, &sslen);
-        if(rc == 0)
-            return 0;
-    }
-
-    if(doping) {
-        make_tid(ttid, "pn", 0);
-        debugf("Sending ping.\n");
-        send_ping((struct sockaddr*)&ss, sslen, ttid, 4);
-        return 1;
-    } else {
-        unsigned char id[20];
-        int i;
-        for(i = 0; i < 20; i++)
-            id[i] = random() & 0xFF;
-        make_tid(ttid, "fn", 0);
-        debugf("Sending find_node.\n");
-        send_find_node((struct sockaddr*)&ss, sslen, ttid, 4, id, want);
-        return 1;
-    }
-}
-
-/* Read and handle one datagram from the given socket.  Returns 1 if a
-   datagram was consumed, 0 if the socket was dry or on error. */
-
-static int
-process_incoming(int s)
-{
-    unsigned char buf[1536], id[ID_LEN];
-    struct sockaddr_storage source_storage;
-    struct sockaddr *source = (struct sockaddr*)&source_storage;
-    socklen_t sourcelen = sizeof(source_storage);
-    struct message m;
-    int rc, i;
-
-    rc = recvfrom(s, buf, sizeof(buf), 0, source, &sourcelen);
-    if(rc < 0)
-        return 0;
-
-    if(sourcelen > sizeof(struct sockaddr_storage))
-        return 1;
-
-    if(is_martian(source))
-        return 1;
-
-    if(rc >= (int)sizeof(buf)) {
-        debugf("Overlong message.\n");
-        return 1;
-    }
-
-    if(parse_message(buf, rc, &m) < 0)
-        return 1;
-
-    /* A message without an id gets an all-zero one. */
-    memcpy(id, m.id ? m.id : zeroes, ID_LEN);
-    if(id_cmp(id, myid) == 0) {
-        debugf("Received message from self.\n");
-        return 1;
-    }
-
-    if(m.type != REPLY && !token_bucket()) {
-        debugf("Dropping request due to rate limiting.\n");
-        return 1;
-    }
-
-    switch(m.type) {
-    case REPLY:
-        if(m.tid_len != 4) {
-            debugf("Broken node truncates transaction ids.\n");
-            return 1;
-        }
-        if(tid_match(m.tid, "pn", NULL)) {
-            debugf("Pong!\n");
-            new_node(id, source, sourcelen, 2);
-        } else if(tid_match(m.tid, "fn", NULL)) {
-            debugf("Nodes found!\n");
-            if(m.nodes_len % 26 != 0 || m.nodes6_len % 38 != 0) {
-                debugf("Unexpected length for node info!\n");
-            } else {
-                new_node(id, source, sourcelen, 2);
-                for(i = 0; i < m.nodes_len / 26; i++) {
-                    const unsigned char *ni = m.nodes + i * 26;
-                    struct sockaddr_in sin;
-                    if(id_cmp(ni, myid) == 0)
-                        continue;
-                    memset(&sin, 0, sizeof(sin));
-                    sin.sin_family = AF_INET;
-                    memcpy(&sin.sin_addr, ni + 20, 4);
-                    memcpy(&sin.sin_port, ni + 24, 2);
-                    new_node(ni, (struct sockaddr*)&sin, sizeof(sin), 0);
-                }
-                for(i = 0; i < m.nodes6_len / 38; i++) {
-                    const unsigned char *ni = m.nodes6 + i * 38;
-                    struct sockaddr_in6 sin6;
-                    if(id_cmp(ni, myid) == 0)
-                        continue;
-                    memset(&sin6, 0, sizeof(sin6));
-                    sin6.sin6_family = AF_INET6;
-                    memcpy(&sin6.sin6_addr, ni + 20, 16);
-                    memcpy(&sin6.sin6_port, ni + 36, 2);
-                    new_node(ni, (struct sockaddr*)&sin6, sizeof(sin6), 0);
-                }
-            }
-        } else {
-            debugf("Unexpected reply!\n");
-        }
-        break;
-    case PING:
-        debugf("Ping (%d)!\n", m.tid_len);
-        new_node(id, source, sourcelen, 1);
-        debugf("Sending pong.\n");
-        send_reply(source, sourcelen, m.tid, m.tid_len, 0);
-        break;
-    case FIND_NODE:
-    case GET_PEERS:
-        debugf("%s", m.type == FIND_NODE ? "Find node!\n" : "Get peers!\n");
-        new_node(id, source, sourcelen, 1);
-        debugf("Sending nodes (%d).\n", m.want);
-        send_reply(source, sourcelen, m.tid, m.tid_len, m.want);
-        break;
-    case ANNOUNCE_PEER:
-        debugf("Announce peer!\n");
-        send_error(source, sourcelen, m.tid, m.tid_len,
-                   203, "This node doesn't accept announces");
-        break;
-    }
-
-    return 1;
-}
-
-/* Read up to DRAIN_BATCH datagrams from each ready socket, alternating so
-   a busy socket can't starve the other. */
-static void
-drain(int ready4, int ready6)
-{
-    int i;
-    token_bucket_refill();
-    for(i = 0; i < DRAIN_BATCH && (ready4 || ready6); i++) {
-        if(ready4)
-            ready4 = process_incoming(dht_socket);
-        if(ready6)
-            ready6 = process_incoming(dht_socket6);
-    }
-}
-
-/* Send one request to keep the lists fed. */
-static void
-crawl(void)
-{
-    int send4, want;
-
-    if(dht_socket6 < 0)
-        send4 = 1;
-    else if(dht_socket < 0)
-        send4 = 0;
-    else
-        send4 = random() % 2;
-
-    if(send4) {
-        want = dht_socket6 >= 0 && list_free(&v6_new) > 8 ?
-            (WANT4 | WANT6) : 0;
-        if(!list_empty(&v4_new))
-            send_request(&v4_new, 1, list_free(&v4_new) < 8, want);
-        else if(!list_empty(&v4_confirmed))
-            send_request(&v4_confirmed, 0, 0, want);
-    } else {
-        want = dht_socket >= 0 && list_free(&v4_new) > 8 ?
-            (WANT4 | WANT6) : 0;
-        if(!list_empty(&v6_new))
-            send_request(&v6_new, 1, list_free(&v6_new) < 8, want);
-        else if(!list_empty(&v6_confirmed))
-            send_request(&v6_confirmed, 0, 0, want);
-    }
-}
-
-/* Milliseconds between crawl() calls.  Draw is a per-crawl random value in
-   [0, 1000), so the idle intervals stay random without being re-rolled
-   every time the state is re-evaluated. */
-static int64_t
-crawl_interval_ms(int draw)
-{
-    if((dht_socket >= 0 && !list_empty(&v4_new)) ||
-       (dht_socket6 >= 0 && !list_empty(&v6_new)))
-        return 1000 / CRAWL_PER_SEC;
-    if((dht_socket >= 0 && list_elements(&v4_confirmed) <= 16) ||
-       (dht_socket6 >= 0 && list_elements(&v6_confirmed) <= 16))
-        return draw;            /* bootstrapping: under a second */
-    return draw * 30;           /* established: under 30 seconds */
-}
-
-int
-main(int argc, char **argv)
-{
-    int port = 6881, quiet = 0, ipv4 = 1, ipv6 = 1;
-    int opt, rc, i, draw, rcvbuf = RCVBUF_SIZE;
-    int64_t last_crawl;
-    unsigned char ttid[4];
-
-    while(1) {
-        opt = getopt(argc, argv, "q46");
-        if(opt < 0)
-            break;
-
-        switch(opt) {
-        case 'q':
-            quiet = 1;
-            break;
-        case '4':
-            ipv6 = 0;
-            break;
-        case '6':
-            ipv4 = 0;
-            break;
-        default:
-            goto usage;
-        }
-    }
-
-    i = optind;
-
-    if(argc < i + 1)
-        goto usage;
-
-    port = atoi(argv[i++]);
-    if(port <= 0 || port >= 0x10000)
-        goto usage;
-
-    if(ipv4) {
-        dht_socket = socket(PF_INET, SOCK_DGRAM, 0);
-        if(dht_socket < 0)
-            perror("socket(IPv4)");
-    }
-
-    if(ipv6) {
-        dht_socket6 = socket(PF_INET6, SOCK_DGRAM, 0);
-        if(dht_socket6 < 0)
-            perror("socket(IPv6)");
-    }
-
-    if(dht_socket < 0 && dht_socket6 < 0) {
-        fprintf(stderr, "Eek!\n");
-        exit(1);
-    }
-
-    if(dht_socket >= 0) {
-        struct sockaddr_in sin;
-        int rc;
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_port = htons(port);
-        rc = bind(dht_socket, (struct sockaddr*)&sin, sizeof(sin));
-        if(rc < 0) {
-            perror("bind(IPv4)");
-            exit(1);
-        }
-
-        rc = fcntl(dht_socket, F_GETFL, 0);
-        if(rc < 0) {
-            perror("F_GETFL");
-            exit(1);
-        }
-            
-        rc = fcntl(dht_socket, F_SETFL, (rc | O_NONBLOCK));
-        if(rc < 0) {
-            perror("F_SETFL");
-            exit(1);
-        }
-
-        /* Best effort. */
-        setsockopt(dht_socket, SOL_SOCKET, SO_RCVBUF,
-                   &rcvbuf, sizeof(rcvbuf));
-    }
-
-    if(dht_socket6 >= 0) {
-        struct sockaddr_in6 sin6;
-        int rc;
-        int val = 1;
-
-        rc = setsockopt(dht_socket6, IPPROTO_IPV6, IPV6_V6ONLY,
-                        (char *)&val, sizeof(val));
-        if(rc < 0) {
-            perror("setsockopt(IPV6_V6ONLY)");
-            exit(1);
-        }
-
-        /* BEP-32 mandates that we should bind this socket to one of our
-           global IPv6 addresses.  In this program, this only happens if
-           the user used the -b flag. */
-
-        memset(&sin6, 0, sizeof(sin6));
-        sin6.sin6_family = AF_INET6;
-        sin6.sin6_port = htons(port);
-        rc = bind(dht_socket6, (struct sockaddr*)&sin6, sizeof(sin6));
-        if(rc < 0) {
-            perror("bind(IPv6)");
-            exit(1);
-        }
-
-        rc = fcntl(dht_socket6, F_GETFL, 0);
-        if(rc < 0) {
-            perror("F_GETFL");
-            exit(1);
-        }
-            
-        rc = fcntl(dht_socket6, F_SETFL, (rc | O_NONBLOCK));
-        if(rc < 0) {
-            perror("F_SETFL");
-            exit(1);
-        }
-
-        /* Best effort. */
-        setsockopt(dht_socket6, SOL_SOCKET, SO_RCVBUF,
-                   &rcvbuf, sizeof(rcvbuf));
-    }
-
-    {
-        int fd;
-        unsigned int seed;
-
-        fd = open("/dev/urandom", O_RDONLY);
-        if(fd < 0) {
-            perror("open(random)");
-            exit(1);
-        }
-
-        rc = read(fd, myid, 20);
-        if(rc < 20) {
-            perror("open(random)");
-            exit(1);
-        }
-
-        rc = read(fd, &seed, sizeof(seed));
-        srandom(seed);
-
-        close(fd);
-    }
-
-    if(!quiet)
-        dht_debug = stdout;
-    
-    while(i < argc) {
-        struct addrinfo hints, *info, *infop;
-        memset(&hints, 0, sizeof(hints));
-        hints.ai_socktype = SOCK_DGRAM;
-        hints.ai_family = 0;
-        if(dht_socket < 0)
-            hints.ai_family = AF_INET6;
-        else if(dht_socket6 < 0)
-            hints.ai_family |= AF_INET;
-        rc = getaddrinfo(argv[i], argv[i + 1], &hints, &info);
-        if(rc != 0) {
-            fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc));
-            exit(1);
-        }
-
-        i++;
-        if(i >= argc)
-            goto usage;
-
-        infop = info;
-        while(infop) {
-            make_tid(ttid, "pn", 0);
-            debugf("Sending ping.\n");
-            send_ping(infop->ai_addr, infop->ai_addrlen, ttid, 4);
-            infop = infop->ai_next;
-        }
-        freeaddrinfo(info);
-
-        i++;
-    }
-
-    list_init(&v4_new);
-    list_init(&v6_new);
-    list_init(&v4_confirmed);
-    list_init(&v6_confirmed);
-
-    now_ms = monotonic_ms();
-    token_bucket_time = now_ms;
-    token_bucket_credit = TOKEN_BUCKET_CAP;
-    last_crawl = now_ms;
-    draw = random() % 1000;
-
-    while(1) {
-        struct timeval tv;
-        fd_set readfds;
-        int64_t interval, wait;
-
-        now_ms = monotonic_ms();
-
-        /* Outbound requests are paced by time, not by how many packets
-           arrive, so heavy inbound load can't drive a feedback loop. */
-        interval = crawl_interval_ms(draw);
-        if(now_ms - last_crawl >= interval) {
-            crawl();
-            last_crawl = now_ms;
-            draw = random() % 1000;
-            interval = crawl_interval_ms(draw);
-        }
-        wait = MAX(last_crawl + interval - now_ms, 0);
-        tv.tv_sec = wait / 1000;
-        tv.tv_usec = (wait % 1000) * 1000;
-
-        FD_ZERO(&readfds);
-        if(dht_socket >= 0)
-            FD_SET(dht_socket, &readfds);
-        if(dht_socket6 >= 0)
-            FD_SET(dht_socket6, &readfds);
-
-        if(dht_debug)
-            debugf("%d+%d %d+%d\n",
-                   list_elements(&v4_confirmed), list_elements(&v6_confirmed),
-                   list_elements(&v4_new), list_elements(&v6_new));
-
-        rc = select(MAX(dht_socket, dht_socket6) + 1, &readfds, NULL, NULL,
-                    &tv);
-
-        if(rc < 0) {
-            if(errno != EINTR) {
-                perror("select");
-                sleep(1);
-            }
-            continue;
-        }
-
-        if(rc > 0) {
-            now_ms = monotonic_ms();
-            drain(dht_socket >= 0 && FD_ISSET(dht_socket, &readfds),
-                  dht_socket6 >= 0 && FD_ISSET(dht_socket6, &readfds));
-        }
-    }
-
- usage:
-    fprintf(stderr, "dht-bootstrap [-q] [-4] [-6] port [node port...]\n");
-    exit(1);
 }
 
 /* Message building.  We could use a proper bencoding printer, but the
@@ -964,140 +530,101 @@ wb_close(struct wbuf *w, const unsigned char *tid, int tid_len, char y)
 }
 
 static void
-wb_send(const struct wbuf *w, const struct sockaddr *sa, socklen_t salen)
+wb_send(const struct wbuf *w, const unsigned char *node, int node_len)
 {
-    int s;
+    struct sockaddr_storage ss;
+    socklen_t sslen;
 
     if(w->err)
         return;
-
-    if(sa->sa_family == AF_INET)
-        s = dht_socket;
-    else if(sa->sa_family == AF_INET6)
-        s = dht_socket6;
-    else
-        s = -1;
-
-    if(s >= 0)
-        sendto(s, w->buf, w->len, 0, sa, salen);
+    sslen = compact_to_sockaddr(node, node_len, &ss);
+    sendto(family_of(node_len)->sock, w->buf, w->len, 0,
+           (struct sockaddr*)&ss, sslen);
 }
 
 static void
-send_ping(const struct sockaddr *sa, socklen_t salen,
-          const unsigned char *tid, int tid_len)
+send_ping(const unsigned char *node, int node_len)
 {
+    static const unsigned char tid[TID_LEN] = "pn";
     unsigned char buf[128];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    debugf("Sending ping.\n");
     wb_open(&w, 'a');
     WB_LIT(&w, "e1:q4:ping");
-    wb_close(&w, tid, tid_len, 'q');
-    wb_send(&w, sa, salen);
+    wb_close(&w, tid, TID_LEN, 'q');
+    wb_send(&w, node, node_len);
 }
 
 static void
-send_find_node(const struct sockaddr *sa, socklen_t salen,
-               const unsigned char *tid, int tid_len,
-               const unsigned char *target, int want)
+send_find_node(const unsigned char *node, int node_len, int want_both)
 {
-    unsigned char buf[192];
+    static const unsigned char tid[TID_LEN] = "fn";
+    unsigned char buf[192], target[ID_LEN];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
+    debugf("Sending find_node.\n");
+    rand_id(target);
     wb_open(&w, 'a');
     WB_LIT(&w, "6:target20:");
     wb_put(&w, target, ID_LEN);
-    if(want > 0) {
-        WB_LIT(&w, "4:wantl");
-        if(want & WANT4)
-            WB_LIT(&w, "2:n4");
-        if(want & WANT6)
-            WB_LIT(&w, "2:n6");
-        WB_LIT(&w, "e");
-    }
+    if(want_both)
+        WB_LIT(&w, "4:wantl2:n42:n6e");
     WB_LIT(&w, "e1:q9:find_node");
-    wb_close(&w, tid, tid_len, 'q');
-    wb_send(&w, sa, salen);
+    wb_close(&w, tid, TID_LEN, 'q');
+    wb_send(&w, node, node_len);
 }
 
-static int
-buffer_random_nodes(int af, unsigned char *nodes)
+/* Append "nodes" or "nodes6" with NODES_PER_REPLY nodes picked at random
+   from the family's confirmed list. */
+static void
+wb_random_nodes(struct wbuf *w, const struct family *f)
 {
-    struct circular_list *list;
-    struct sockaddr_storage ss;
-    socklen_t sslen;
-    unsigned char id[20];
-    int n;
-    int rc;
+    const struct circular_list *list = &f->confirmed;
+    int n = list_elements(list), k = n > 0 ? NODES_PER_REPLY : 0;
+    unsigned char *p;
+    int i;
 
-    switch(af) {
-    case AF_INET: list = &v4_confirmed; break;
-    case AF_INET6: list = &v6_confirmed; break;
-    default: abort();
-    }
+    if(k == 0)
+        return;
 
-    n = 0;
-    while(n < NODES_PER_REPLY) {
-        rc = list_random(list, id, &ss, &sslen);
-        if(rc < 1)
-            break;
-        switch(af) {
-        case AF_INET: {
-            struct sockaddr_in *sin = (struct sockaddr_in*)&ss;
-            memcpy(nodes + n * 26, id, 20);
-            memcpy(nodes + n * 26 + 20, &sin->sin_addr, 4);
-            memcpy(nodes + n * 26 + 24, &sin->sin_port, 2);
-            n++;
-            break;
-        }
-        case AF_INET6: {
-            struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)&ss;
-            memcpy(nodes + n * 38, id, 20);
-            memcpy(nodes + n * 38 + 20, &sin6->sin6_addr, 16);
-            memcpy(nodes + n * 38 + 36, &sin6->sin6_port, 2);
-            n++;
-            break;
-        }
-        default:
-            abort();
-        }
-    }
-    return n;
+    if(f->node_len == COMPACT4_LEN)
+        WB_LIT(w, "5:nodes");
+    else
+        WB_LIT(w, "6:nodes6");
+    wb_uint(w, k * f->node_len);
+    WB_LIT(w, ":");
+    p = wb_reserve(w, k * f->node_len);
+    if(p == NULL)
+        return;
+
+    for(i = 0; i < k; i++)
+        memcpy(p + i * f->node_len, list_at(list, rand_below(n)),
+               f->node_len);
 }
 
 /* Reply to a ping (want == 0) or find_node/get_peers.  A negative want means
    the querier didn't say: give it nodes of its own family. */
 static void
-send_reply(const struct sockaddr *sa, socklen_t salen,
+send_reply(const unsigned char *node, int node_len,
            const unsigned char *tid, int tid_len, int want)
 {
     unsigned char buf[2048];
-    unsigned char nodes[NODES_PER_REPLY * 26], nodes6[NODES_PER_REPLY * 38];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
-    int n;
 
     if(want < 0)
-        want = sa->sa_family == AF_INET ? WANT4 : WANT6;
+        want = node_len == COMPACT4_LEN ? WANT4 : WANT6;
 
     wb_open(&w, 'r');
-    if(want & WANT4) {
-        n = buffer_random_nodes(AF_INET, nodes);
-        if(n > 0) {
-            WB_LIT(&w, "5:nodes");
-            wb_string(&w, nodes, n * 26);
-        }
-    }
-    if(want & WANT6) {
-        n = buffer_random_nodes(AF_INET6, nodes6);
-        if(n > 0) {
-            WB_LIT(&w, "6:nodes6");
-            wb_string(&w, nodes6, n * 38);
-        }
-    }
+    if(want & WANT4)
+        wb_random_nodes(&w, &families[0]);
+    if(want & WANT6)
+        wb_random_nodes(&w, &families[1]);
     WB_LIT(&w, "e");
     wb_close(&w, tid, tid_len, 'r');
-    wb_send(&w, sa, salen);
+    wb_send(&w, node, node_len);
 }
 
 static void
-send_error(const struct sockaddr *sa, socklen_t salen,
+send_error(const unsigned char *node, int node_len,
            const unsigned char *tid, int tid_len,
            unsigned code, const char *message)
 {
@@ -1109,11 +636,23 @@ send_error(const struct sockaddr *sa, socklen_t salen,
     wb_string(&w, message, strlen(message));
     WB_LIT(&w, "e");
     wb_close(&w, tid, tid_len, 'e');
-    wb_send(&w, sa, salen);
+    wb_send(&w, node, node_len);
 }
 
 /* Message parsing: a bounds-checked walk over the bencoded dictionary.
    Every returned pointer points into the receive buffer. */
+
+struct message {
+    int type;
+    const unsigned char *tid;
+    int tid_len;
+    const unsigned char *id;    /* ID_LEN bytes, or NULL */
+    const unsigned char *nodes;
+    int nodes_len;
+    const unsigned char *nodes6;
+    int nodes6_len;
+    int want;                   /* WANT4 | WANT6, or -1 if absent */
+};
 
 #define KEY_IS(k, klen, lit) \
     ((klen) == (int)sizeof(lit) - 1 && memcmp((k), (lit), (klen)) == 0)
@@ -1300,4 +839,366 @@ parse_message(const unsigned char *buf, int buflen, struct message *m)
         return -1;
 
     return 0;
+}
+
+static void
+add_nodes(const unsigned char *nodes, int len, int node_len)
+{
+    int i;
+    for(i = 0; i + node_len <= len; i += node_len)
+        if(memcmp(nodes + i, myid, ID_LEN) != 0)
+            new_node(nodes + i, node_len, 0);
+}
+
+static void
+handle_reply(const struct message *m, const unsigned char *node, int node_len)
+{
+    if(m->tid_len != TID_LEN) {
+        debugf("Broken node truncates transaction ids.\n");
+        return;
+    }
+    if(memcmp(m->tid, "pn", 2) == 0) {
+        debugf("Pong!\n");
+        new_node(node, node_len, 2);
+    } else if(memcmp(m->tid, "fn", 2) == 0) {
+        debugf("Nodes found!\n");
+        if(m->nodes_len % COMPACT4_LEN != 0 ||
+           m->nodes6_len % COMPACT6_LEN != 0) {
+            debugf("Unexpected length for node info!\n");
+            return;
+        }
+        new_node(node, node_len, 2);
+        add_nodes(m->nodes, m->nodes_len, COMPACT4_LEN);
+        add_nodes(m->nodes6, m->nodes6_len, COMPACT6_LEN);
+    } else {
+        debugf("Unexpected reply!\n");
+    }
+}
+
+/* Read and handle one datagram from the given socket.  Returns 1 if a
+   datagram was consumed, 0 if the socket was dry or on error. */
+
+static int
+process_incoming(int s)
+{
+    unsigned char buf[1536];
+    unsigned char node[COMPACT6_LEN];
+    struct sockaddr_storage source;
+    socklen_t sourcelen = sizeof(source);
+    struct message m;
+    int rc, node_len;
+
+    rc = recvfrom(s, buf, sizeof(buf), 0, (struct sockaddr*)&source,
+                  &sourcelen);
+    if(rc < 0)
+        return 0;
+
+    if(rc >= (int)sizeof(buf)) {
+        debugf("Overlong message.\n");
+        return 1;
+    }
+
+    node_len = sockaddr_to_compact((struct sockaddr*)&source, sourcelen, node);
+    if(node_len == 0 || is_martian(node, node_len))
+        return 1;
+
+    if(parse_message(buf, rc, &m) < 0)
+        return 1;
+
+    /* A message without an id gets an all-zero one. */
+    memcpy(node, m.id ? m.id : zeroes, ID_LEN);
+    if(memcmp(node, myid, ID_LEN) == 0) {
+        debugf("Received message from self.\n");
+        return 1;
+    }
+
+    if(m.type != REPLY && !token_bucket()) {
+        debugf("Dropping request due to rate limiting.\n");
+        return 1;
+    }
+
+    switch(m.type) {
+    case REPLY:
+        handle_reply(&m, node, node_len);
+        break;
+    case PING:
+        debugf("Ping (%d)!\n", m.tid_len);
+        new_node(node, node_len, 1);
+        debugf("Sending pong.\n");
+        send_reply(node, node_len, m.tid, m.tid_len, 0);
+        break;
+    case FIND_NODE:
+    case GET_PEERS:
+        debugf("%s", m.type == FIND_NODE ? "Find node!\n" : "Get peers!\n");
+        new_node(node, node_len, 1);
+        debugf("Sending nodes (%d).\n", m.want);
+        send_reply(node, node_len, m.tid, m.tid_len, m.want);
+        break;
+    case ANNOUNCE_PEER:
+        debugf("Announce peer!\n");
+        send_error(node, node_len, m.tid, m.tid_len,
+                   203, "This node doesn't accept announces");
+        break;
+    }
+
+    return 1;
+}
+
+/* Read up to DRAIN_BATCH datagrams from each ready socket, alternating so
+   a busy socket can't starve the other. */
+static void
+drain(int ready4, int ready6)
+{
+    int i;
+    token_bucket_refill();
+    for(i = 0; i < DRAIN_BATCH && (ready4 || ready6); i++) {
+        if(ready4)
+            ready4 = process_incoming(families[0].sock);
+        if(ready6)
+            ready6 = process_incoming(families[1].sock);
+    }
+}
+
+static int64_t
+crawl_due(const struct family *f)
+{
+    if(!list_empty(&f->fresh))
+        return f->last_crawl + 1000 / CRAWL_PER_SEC;
+    if(list_elements(&f->confirmed) <= 16)
+        return f->last_crawl + f->idle_ms / 30;         /* bootstrapping */
+    return f->last_crawl + f->idle_ms;
+}
+
+/* Send one request to keep the lists fed: to a fresh node if there is one,
+   else to a random confirmed node. */
+static void
+crawl(struct family *f)
+{
+    const struct family *o = other_family(f);
+    const int want_both = o->sock >= 0 && list_free(&o->fresh) > 8;
+
+    if(!list_empty(&f->fresh)) {
+        /* Nearly full: confirm what we have rather than learn more. */
+        const unsigned char *node = list_at(&f->fresh, 0);
+        if(list_free(&f->fresh) < 8)
+            send_ping(node, f->node_len);
+        else
+            send_find_node(node, f->node_len, want_both);
+        list_drop_head(&f->fresh);
+    } else if(!list_empty(&f->confirmed)) {
+        send_find_node(list_at(&f->confirmed,
+                               rand_below(list_elements(&f->confirmed))),
+                       f->node_len, want_both);
+    }
+
+    f->last_crawl = now_ms;
+    f->idle_ms = rand_below(IDLE_CRAWL_MS);
+}
+
+static void
+read_random(void *buf, size_t len)
+{
+    int fd = open("/dev/urandom", O_RDONLY);
+    if(fd < 0 || read(fd, buf, len) != (ssize_t)len) {
+        perror("/dev/urandom");
+        exit(1);
+    }
+    close(fd);
+}
+
+static int
+open_socket(int af, int port)
+{
+    const char *name = af == AF_INET ? "IPv4" : "IPv6";
+    struct sockaddr_storage ss;
+    socklen_t sslen;
+    int s, rc, one = 1, rcvbuf = RCVBUF_SIZE;
+
+    s = socket(af, SOCK_DGRAM, 0);
+    if(s < 0) {
+        fprintf(stderr, "socket(%s): %s\n", name, strerror(errno));
+        return -1;
+    }
+
+    memset(&ss, 0, sizeof(ss));
+    if(af == AF_INET) {
+        struct sockaddr_in *sin = (struct sockaddr_in*)&ss;
+        sin->sin_family = AF_INET;
+        sin->sin_port = htons(port);
+        sslen = sizeof(*sin);
+    } else {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6*)&ss;
+        rc = setsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &one, sizeof(one));
+        if(rc < 0) {
+            perror("setsockopt(IPV6_V6ONLY)");
+            exit(1);
+        }
+        /* BEP-32 mandates that we should bind this socket to one of our
+           global IPv6 addresses.  This program binds the wildcard. */
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons(port);
+        sslen = sizeof(*sin6);
+    }
+
+    if(bind(s, (struct sockaddr*)&ss, sslen) < 0) {
+        fprintf(stderr, "bind(%s): %s\n", name, strerror(errno));
+        exit(1);
+    }
+
+    rc = fcntl(s, F_GETFL, 0);
+    if(rc < 0 || fcntl(s, F_SETFL, rc | O_NONBLOCK) < 0) {
+        perror("fcntl");
+        exit(1);
+    }
+
+    /* Best effort. */
+    setsockopt(s, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
+
+    return s;
+}
+
+/* Ping the addresses of a bootstrap node given on the command line. */
+static void
+add_seed(const char *host, const char *service)
+{
+    struct addrinfo hints, *info, *infop;
+    int rc;
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_socktype = SOCK_DGRAM;
+    if(families[0].sock < 0)
+        hints.ai_family = AF_INET6;
+    else if(families[1].sock < 0)
+        hints.ai_family = AF_INET;
+    rc = getaddrinfo(host, service, &hints, &info);
+    if(rc != 0) {
+        fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc));
+        exit(1);
+    }
+    for(infop = info; infop; infop = infop->ai_next) {
+        unsigned char node[COMPACT6_LEN];
+        int node_len = sockaddr_to_compact(infop->ai_addr, infop->ai_addrlen,
+                                           node);
+        if(node_len != 0)
+            send_ping(node, node_len);
+    }
+    freeaddrinfo(info);
+}
+
+int
+main(int argc, char **argv)
+{
+    int port, quiet = 0, ipv4 = 1, ipv6 = 1;
+    int opt, rc, i, fam;
+    uint64_t seeds[2];
+
+    while((opt = getopt(argc, argv, "q46")) >= 0) {
+        switch(opt) {
+        case 'q':
+            quiet = 1;
+            break;
+        case '4':
+            ipv6 = 0;
+            break;
+        case '6':
+            ipv4 = 0;
+            break;
+        default:
+            goto usage;
+        }
+    }
+
+    i = optind;
+
+    /* A port, then (node, port) pairs. */
+    if(argc - i < 1 || (argc - i - 1) % 2 != 0)
+        goto usage;
+
+    port = atoi(argv[i++]);
+    if(port <= 0 || port >= 0x10000)
+        goto usage;
+
+    families[0].sock = ipv4 ? open_socket(AF_INET, port) : -1;
+    families[1].sock = ipv6 ? open_socket(AF_INET6, port) : -1;
+    if(families[0].sock < 0 && families[1].sock < 0) {
+        fprintf(stderr, "Eek!\n");
+        exit(1);
+    }
+
+    read_random(myid, sizeof(myid));
+    read_random(seeds, sizeof(seeds));
+    rng_state = seeds[0] | 1;
+    hash_seed = seeds[1];
+
+    for(fam = 0; fam < 2; fam++) {
+        /* A closed family's zeroed lists simply read as empty. */
+        if(families[fam].sock < 0)
+            continue;
+        list_init(&families[fam].fresh, CIRCULAR_LIST_SIZE,
+                  families[fam].node_len);
+        list_init(&families[fam].confirmed, CIRCULAR_LIST_SIZE,
+                  families[fam].node_len);
+    }
+
+    if(!quiet)
+        dht_debug = stdout;
+
+    now_ms = monotonic_ms();
+
+    for(; i < argc; i += 2)
+        add_seed(argv[i], argv[i + 1]);
+
+    token_bucket_time = now_ms;
+    token_bucket_credit = TOKEN_BUCKET_CAP;
+
+    while(1) {
+        struct timeval tv;
+        fd_set readfds;
+        int64_t wait = IDLE_CRAWL_MS;
+
+        now_ms = monotonic_ms();
+
+        /* Outbound requests are paced by time, not by how many packets
+           arrive, so heavy inbound load can't drive a feedback loop. */
+        FD_ZERO(&readfds);
+        for(fam = 0; fam < 2; fam++) {
+            if(families[fam].sock < 0)
+                continue;
+            if(now_ms >= crawl_due(&families[fam]))
+                crawl(&families[fam]);
+            wait = MIN(wait, crawl_due(&families[fam]) - now_ms);
+            FD_SET(families[fam].sock, &readfds);
+        }
+        tv.tv_sec = wait / 1000;
+        tv.tv_usec = (wait % 1000) * 1000;
+
+        debugf("%d+%d %d+%d\n",
+               list_elements(&families[0].confirmed),
+               list_elements(&families[1].confirmed),
+               list_elements(&families[0].fresh),
+               list_elements(&families[1].fresh));
+
+        rc = select(MAX(families[0].sock, families[1].sock) + 1,
+                    &readfds, NULL, NULL, &tv);
+
+        if(rc < 0) {
+            if(errno != EINTR) {
+                perror("select");
+                sleep(1);
+            }
+            continue;
+        }
+
+        if(rc > 0) {
+            now_ms = monotonic_ms();
+            drain(families[0].sock >= 0 &&
+                  FD_ISSET(families[0].sock, &readfds),
+                  families[1].sock >= 0 &&
+                  FD_ISSET(families[1].sock, &readfds));
+        }
+    }
+
+ usage:
+    fprintf(stderr, "dht-bootstrap [-q] [-4] [-6] port [node port...]\n");
+    exit(1);
 }
