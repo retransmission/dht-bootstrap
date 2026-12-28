@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 import socket, os, sys
 
-host = sys.argv[1] if len(sys.argv) > 1 else "dht.transmissiontorrent.com"
+host = sys.argv[1] if len(sys.argv) > 1 else "dht.retransmission.org"
 port = int(sys.argv[2]) if len(sys.argv) > 2 else 6881
 want = sys.argv[3] if len(sys.argv) > 3 else None
 fam_filter = {"4": socket.AF_INET, "6": socket.AF_INET6}.get(want)
