@@ -48,13 +48,22 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #define COMPACT4_LEN (ID_LEN + 4 + 2)
 #define COMPACT6_LEN (ID_LEN + 16 + 2)
 
-/* Our transaction ids are a keyed hash of the current time epoch and the
-   port and address the request went to.  A reply is only accepted if it
-   matches, so nobody can feed us replies to requests we never sent, or
-   replay one for long.  The hash is not cryptographic, but the key is
-   secret and never leaves the process. */
-#define TID_LEN 6
-#define TID_EPOCH_MS 30000
+/* Our transaction ids are a 2-byte sequence number followed by a keyed hash
+   of the request's number and of the port and address it went to.  A reply
+   is only accepted if it matches the latest request with that sequence
+   number, and only once, so nobody can feed us replies to requests we
+   never sent, or replay one.  The hash is not cryptographic, but the key
+   is secret and never leaves the process. */
+#define TID_SEQ_LEN 2
+#define TID_MAC_LEN 4
+#define TID_LEN (TID_SEQ_LEN + TID_MAC_LEN)
+/* Requests that can await a reply at once: one per sequence number.  The
+   sequence number of a reply indexes the pending bitmap as it comes off
+   the wire, so this must cover every value it can take. */
+#define TID_SLOTS (1 << (8 * TID_SEQ_LEN))
+#if TID_SEQ_LEN != 2
+#error make_tid() and tid_take() read and write a 2-byte sequence number
+#endif
 
 /* How many confirmed nodes we keep per family: the pool replies are drawn
    from.  Bigger lists let a well-resourced server hand out a more diverse
@@ -116,6 +125,8 @@ static unsigned char myid[ID_LEN];
 static uint64_t rng_state;
 static uint64_t hash_seed;
 static uint64_t tid_key[2];
+static uint64_t tid_count;              /* requests sent so far */
+static unsigned char tid_pending[TID_SLOTS / 8];    /* one bit per slot */
 
 /* Monotonic time in milliseconds, refreshed at each main-loop wakeup. */
 static int64_t now_ms;
@@ -272,34 +283,57 @@ compact_to_sockaddr(const unsigned char *node, int node_len,
     }
 }
 
+/* The keyed hash in the tid of request number count, sent to node. */
 static void
-make_tid(unsigned char *tid, const unsigned char *node, int node_len,
-         int64_t epoch)
+tid_mac(unsigned char *mac, uint64_t count,
+        const unsigned char *node, int node_len)
 {
-    /* The epoch is mixed before it seeds the hash.  Xored in directly, it
+    /* The count is mixed before it seeds the hash.  Xored in directly, it
        would cancel against the leading address bytes, and a tid would be
-       valid for some other, computable address in every later epoch. */
-    uint64_t mac = mix64(hash_bytes(mix64(tid_key[0] ^ (uint64_t)epoch),
-                                    node_key(node), node_key_len(node_len)) ^
-                         tid_key[1]);
-    memcpy(tid, &mac, TID_LEN);
+       valid for some other, computable address under a later count. */
+    const uint64_t h = mix64(hash_bytes(mix64(tid_key[0] ^ count),
+                                        node_key(node),
+                                        node_key_len(node_len)) ^
+                             tid_key[1]);
+    memcpy(mac, &h, TID_MAC_LEN);
 }
 
-/* Accept tids from this epoch or the previous one. */
-static int
-tid_valid(const unsigned char *tid, int tid_len,
-          const unsigned char *node, int node_len)
+/* Make the tid of a new request to node, and start expecting its reply. */
+static void
+make_tid(unsigned char *tid, const unsigned char *node, int node_len)
 {
-    unsigned char expected[TID_LEN];
-    int64_t epoch = now_ms / TID_EPOCH_MS;
+    const uint64_t count = tid_count++;
+    const unsigned seq = count % TID_SLOTS;
+
+    tid[0] = seq >> 8;
+    tid[1] = seq & 0xFF;
+    tid_mac(tid + TID_SEQ_LEN, count, node, node_len);
+    tid_pending[seq / 8] |= 1 << (seq % 8);
+}
+
+/* Whether tid belongs to a request to node that still awaits its reply.
+   If it does, that reply has now arrived: the tid won't be taken again. */
+static int
+tid_take(const unsigned char *tid, int tid_len,
+         const unsigned char *node, int node_len)
+{
+    unsigned char expected[TID_MAC_LEN];
+    unsigned seq;
+    uint64_t count;
 
     if(tid_len != TID_LEN)
         return 0;
-    make_tid(expected, node, node_len, epoch);
-    if(memcmp(expected, tid, TID_LEN) == 0)
-        return 1;
-    make_tid(expected, node, node_len, epoch - 1);
-    return memcmp(expected, tid, TID_LEN) == 0;
+    seq = tid[0] << 8 | tid[1];
+    if(!(tid_pending[seq / 8] & 1 << (seq % 8)))
+        return 0;
+    /* The latest request with this sequence number: an older one has had
+       its slot reused, and its reply is no longer accepted. */
+    count = tid_count - 1 - (tid_count - 1 - seq) % TID_SLOTS;
+    tid_mac(expected, count, node, node_len);
+    if(memcmp(expected, tid + TID_SEQ_LEN, TID_MAC_LEN) != 0)
+        return 0;
+    tid_pending[seq / 8] &= ~(1 << (seq % 8));
+    return 1;
 }
 
 /* A ring of compact nodes, oldest at head.  Each slot is an int (the next
@@ -604,7 +638,7 @@ send_ping(const unsigned char *node, int node_len)
     unsigned char buf[128], tid[TID_LEN];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
     debugf("Sending ping.\n");
-    make_tid(tid, node, node_len, now_ms / TID_EPOCH_MS);
+    make_tid(tid, node, node_len);
     wb_open(&w, 'a');
     WB_LIT(&w, "e1:q4:ping");
     wb_close(&w, tid, TID_LEN, 'q');
@@ -617,7 +651,7 @@ send_find_node(const unsigned char *node, int node_len, int want_both)
     unsigned char buf[192], tid[TID_LEN], target[ID_LEN];
     struct wbuf w = { buf, 0, sizeof(buf), 0 };
     debugf("Sending find_node.\n");
-    make_tid(tid, node, node_len, now_ms / TID_EPOCH_MS);
+    make_tid(tid, node, node_len);
     rand_id(target);
     wb_open(&w, 'a');
     WB_LIT(&w, "6:target20:");
@@ -937,7 +971,7 @@ add_nodes(const unsigned char *nodes, int len, int node_len)
 static void
 handle_reply(const struct message *m, const unsigned char *node, int node_len)
 {
-    if(!tid_valid(m->tid, m->tid_len, node, node_len)) {
+    if(!tid_take(m->tid, m->tid_len, node, node_len)) {
         debugf("Unexpected reply!\n");
         return;
     }
