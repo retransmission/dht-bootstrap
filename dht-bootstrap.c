@@ -115,6 +115,11 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
 #define NODES4_PER_REPLY 8
 #define NODES6_PER_REPLY 16
 
+/* Number of nodes we take from one reply, per family.  Honest nodes send
+   8, some 16.  A datagram has room for far more, and that many would let a
+   single reply displace a good part of the fresh queue. */
+#define NODES_TAKEN_PER_REPLY 16
+
 static const unsigned char zeroes[ID_LEN] = {0};
 static const unsigned char v4prefix[16] = {
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF, 0, 0, 0, 0
@@ -963,6 +968,7 @@ static void
 add_nodes(const unsigned char *nodes, int len, int node_len)
 {
     int i;
+    len = MIN(len, NODES_TAKEN_PER_REPLY * node_len);
     for(i = 0; i + node_len <= len; i += node_len)
         if(is_global(nodes + i, node_len))
             new_node(nodes + i, node_len, 0);
