@@ -990,6 +990,14 @@ add_nodes(const unsigned char *nodes, int len, int node_len)
 static void
 handle_reply(const struct message *m, const unsigned char *node, int node_len)
 {
+    /* new_node() won't list a sender without an id, so it would stay
+       eligible for crawling, and get to tell us about more nodes on every
+       pass of the fresh queue instead of once per stay in the confirmed
+       list. */
+    if(memcmp(node, zeroes, ID_LEN) == 0) {
+        debugf("Reply without an id!\n");
+        return;
+    }
     if(!tid_take(m->tid, m->tid_len, node, node_len)) {
         debugf("Unexpected reply!\n");
         return;
