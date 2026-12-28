@@ -1207,7 +1207,8 @@ open_socket(int af, int port)
     return s;
 }
 
-/* Remember the addresses of a bootstrap node given on the command line. */
+/* Remember the addresses of a bootstrap node given on the command line.
+   One that doesn't resolve is skipped: the others may still do. */
 static void
 add_seed(const char *host, const char *service)
 {
@@ -1222,8 +1223,9 @@ add_seed(const char *host, const char *service)
         hints.ai_family = AF_INET;
     rc = getaddrinfo(host, service, &hints, &info);
     if(rc != 0) {
-        fprintf(stderr, "getaddrinfo: %s\n", gai_strerror(rc));
-        exit(1);
+        fprintf(stderr, "Ignoring bootstrap node %s: %s\n",
+                host, gai_strerror(rc));
+        return;
     }
     for(infop = info; infop; infop = infop->ai_next) {
         unsigned char node[COMPACT6_LEN];
@@ -1305,8 +1307,18 @@ main(int argc, char **argv)
     if(!quiet)
         dht_debug = stdout;
 
-    for(; i < argc; i += 2)
-        add_seed(argv[i], argv[i + 1]);
+    if(i < argc) {
+        for(; i < argc; i += 2)
+            add_seed(argv[i], argv[i + 1]);
+        /* Bootstrap nodes are only resolved here.  If we were given some
+           and can use none, exit, so that whoever started us tries again.
+           Running on, we would only have the nodes that query us to crawl,
+           and those are mostly young ones. */
+        if(families[0].nseeds + families[1].nseeds == 0) {
+            fprintf(stderr, "No usable bootstrap node.\n");
+            exit(1);
+        }
+    }
     for(fam = 0; fam < 2; fam++) {
         for(i = 0; i < families[fam].nseeds; i++)
             new_node(families[fam].seeds[i], families[fam].node_len, 0);
