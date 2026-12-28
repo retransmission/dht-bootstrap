@@ -272,7 +272,10 @@ static void
 make_tid(unsigned char *tid, const unsigned char *node, int node_len,
          int64_t epoch)
 {
-    uint64_t mac = mix64(hash_bytes(tid_key[0] ^ (uint64_t)epoch,
+    /* The epoch is mixed before it seeds the hash.  Xored in directly, it
+       would cancel against the leading address bytes, and a tid would be
+       valid for some other, computable address in every later epoch. */
+    uint64_t mac = mix64(hash_bytes(mix64(tid_key[0] ^ (uint64_t)epoch),
                                     node_key(node), node_key_len(node_len)) ^
                          tid_key[1]);
     memcpy(tid, &mac, TID_LEN);
