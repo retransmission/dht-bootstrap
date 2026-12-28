@@ -99,8 +99,12 @@ enum { REPLY, PING, FIND_NODE, GET_PEERS, ANNOUNCE_PEER };
    net.core.rmem_max. */
 #define RCVBUF_SIZE (4 * 1024 * 1024)
 
-/* Number of nodes returned in a find_node/get_peers reply, per family. */
-#define NODES_PER_REPLY 16
+/* Number of nodes returned in a find_node/get_peers reply.  IPv4 stays at
+   BEP 5's K: jech's dht.c up to 0.22, as bundled in Transmission 2.x,
+   discards a "nodes" string of 256 bytes or more, i.e. more than 9 nodes.
+   Its "nodes6" limit is 1024 bytes, so IPv6 replies can carry more. */
+#define NODES4_PER_REPLY 8
+#define NODES6_PER_REPLY 16
 
 static const unsigned char zeroes[ID_LEN] = {0};
 static const unsigned char v4prefix[16] = {
@@ -421,6 +425,7 @@ list_push(struct circular_list *list, const unsigned char *node,
 struct family {
     int sock;
     int node_len;
+    int nodes_per_reply;
     struct circular_list fresh, confirmed;
     int64_t last_crawl;
     int64_t idle_ms;
@@ -429,8 +434,8 @@ struct family {
 };
 
 static struct family families[2] = {   /* IPv4, IPv6 */
-    { .node_len = COMPACT4_LEN },
-    { .node_len = COMPACT6_LEN },
+    { .node_len = COMPACT4_LEN, .nodes_per_reply = NODES4_PER_REPLY },
+    { .node_len = COMPACT6_LEN, .nodes_per_reply = NODES6_PER_REPLY },
 };
 
 static inline struct family *
@@ -624,14 +629,14 @@ send_find_node(const unsigned char *node, int node_len, int want_both)
     wb_send(&w, node, node_len);
 }
 
-/* Append "nodes" or "nodes6" with up to NODES_PER_REPLY distinct nodes
+/* Append "nodes" or "nodes6" with up to nodes_per_reply distinct nodes
    picked at random from the family's confirmed list. */
 static void
 wb_random_nodes(struct wbuf *w, const struct family *f)
 {
     const struct circular_list *list = &f->confirmed;
-    int n = list_elements(list), k = MIN(n, NODES_PER_REPLY);
-    int picked[NODES_PER_REPLY];
+    int n = list_elements(list), k = MIN(n, f->nodes_per_reply);
+    int picked[MAX(NODES4_PER_REPLY, NODES6_PER_REPLY)];
     unsigned char *p;
     int i, j;
 
@@ -650,7 +655,7 @@ wb_random_nodes(struct wbuf *w, const struct family *f)
 
     for(i = 0; i < k; i++) {
         int r;
-        if(n <= NODES_PER_REPLY) {
+        if(n == k) {
             r = i;
         } else {
         again:
