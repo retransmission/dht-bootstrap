@@ -218,23 +218,36 @@ hash_bytes(uint64_t seed, const unsigned char *p, int len)
     return h;
 }
 
-/* The address and port of a compact node, i.e. what identifies it. */
+/* The address and port of a compact node: where a request to it goes and
+   where its reply must come from. */
 static inline const unsigned char *
-node_key(const unsigned char *node)
+node_addr(const unsigned char *node)
 {
     return node + ID_LEN;
 }
 
 static inline int
-node_key_len(int node_len)
+node_addr_len(int node_len)
 {
     return node_len - ID_LEN;
+}
+
+/* What tells nodes apart in our lists: the IPv4 address or the IPv6 /64,
+   i.e. the start of the address.  A host gets one slot however many ports
+   it answers on, and so does an IPv6 subnet however many of its addresses
+   do.  Whoever holds a shorter IPv6 prefix still gets a slot per /64.  The
+   price is that a node which moves to another port, or to another address
+   of its /64, is not learnt again until its old entry has left the list. */
+static inline int
+node_host_len(int node_len)
+{
+    return node_len == COMPACT4_LEN ? 4 : 8;
 }
 
 static int
 is_martian(const unsigned char *node, int node_len)
 {
-    const unsigned char *a = node_key(node);
+    const unsigned char *a = node_addr(node);
     if(node_len == COMPACT4_LEN) {
         return (a[4] == 0 && a[5] == 0) ||
             a[0] == 0 || a[0] == 127 || (a[0] & 0xE0) == 0xE0;
@@ -297,8 +310,8 @@ tid_mac(unsigned char *mac, uint64_t count,
        would cancel against the leading address bytes, and a tid would be
        valid for some other, computable address under a later count. */
     const uint64_t h = mix64(hash_bytes(mix64(tid_key[0] ^ count),
-                                        node_key(node),
-                                        node_key_len(node_len)) ^
+                                        node_addr(node),
+                                        node_addr_len(node_len)) ^
                              tid_key[1]);
     memcpy(mac, &h, TID_MAC_LEN);
 }
@@ -343,8 +356,8 @@ tid_take(const unsigned char *tid, int tid_len,
 
 /* A ring of compact nodes, oldest at head.  Each slot is an int (the next
    slot in the same hash bucket, or -1) followed by the compact node, padded
-   to keep the int aligned.  The hash index lets new_node() reject duplicate
-   addresses in O(1). */
+   to keep the int aligned.  The hash index lets new_node() reject a host
+   it already has in O(1). */
 
 struct circular_list {
     int head;
@@ -415,7 +428,7 @@ list_init(struct circular_list *list, int size, int node_len)
 static inline uint64_t
 node_hash(const unsigned char *node, int node_len)
 {
-    return hash_bytes(hash_seed, node_key(node), node_key_len(node_len));
+    return hash_bytes(hash_seed, node_addr(node), node_host_len(node_len));
 }
 
 static int
@@ -424,8 +437,8 @@ list_contains(const struct circular_list *list, const unsigned char *node,
 {
     int i;
     for(i = list->hash[hash & list->mask]; i != -1; i = *slot_next(list, i)) {
-        if(memcmp(node_key(slot_node(list, i)), node_key(node),
-                  node_key_len(list->node_len)) == 0)
+        if(memcmp(node_addr(slot_node(list, i)), node_addr(node),
+                  node_host_len(list->node_len)) == 0)
             return 1;
     }
     return 0;
@@ -954,7 +967,7 @@ parse_message(const unsigned char *buf, int buflen, struct message *m)
 static int
 is_global(const unsigned char *node, int node_len)
 {
-    const unsigned char *a = node_key(node);
+    const unsigned char *a = node_addr(node);
     if(node_len == COMPACT6_LEN)
         return (a[0] & 0xE0) == 0x20;           /* 2000::/3 */
     return !(a[0] == 10 ||
